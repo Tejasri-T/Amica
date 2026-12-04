@@ -1,20 +1,28 @@
 """
 Amica — Task Management Tools
-LangChain tools for adding, retrieving, updating, and checking task conflicts.
+LangChain tool wrappers delegating to shared task helpers in database.py.
 """
 
+from __future__ import annotations
+
 import json
-from datetime import datetime, date, time, timedelta
 from typing import Optional
+
 from langchain_core.tools import tool
-from sqlalchemy import and_
 
-from database import get_db_session, Task, TaskPriority, TaskStatus
+from database import (
+    check_time_conflict,
+    complete_task_record,
+    create_task_record,
+    delete_task_record,
+    get_db_session,
+    list_task_records,
+    parse_due_date,
+    parse_due_time,
+    update_task_record,
+)
 
 
-# ---------------------------------------------------------------------------
-# Tool: Add Task
-# ---------------------------------------------------------------------------
 @tool
 def add_task(
     title: str,
@@ -35,56 +43,25 @@ def add_task(
         priority: Priority level — 'low', 'medium', or 'high'.
     """
     try:
-        # Parse date/time
-        parsed_date = None
-        parsed_time = None
-
-        if due_date:
-            parsed_date = datetime.strptime(due_date, "%Y-%m-%d").date()
-        if due_time:
-            parsed_time = datetime.strptime(due_time, "%H:%M").time()
-
-        # Validate priority
-        try:
-            task_priority = TaskPriority(priority.lower())
-        except ValueError:
-            task_priority = TaskPriority.medium
-
-        # Check for conflicts before adding
-        if parsed_date and parsed_time:
-            conflict_result = _check_time_conflict(
-                parsed_date, parsed_time, duration_minutes
+        task_dict, conflict = create_task_record(
+            title=title,
+            description=description,
+            due_date=due_date,
+            due_time=due_time,
+            duration_minutes=duration_minutes,
+            priority=priority,
+        )
+        if conflict:
+            return (
+                f"⚠ SCHEDULING CONFLICT DETECTED!\n{conflict}\n"
+                f"The task '{title}' was NOT added. "
+                f"Please suggest a different time to the user."
             )
-            if conflict_result:
-                return (
-                    f"⚠ SCHEDULING CONFLICT DETECTED!\n{conflict_result}\n"
-                    f"The task '{title}' was NOT added. "
-                    f"Please suggest a different time to the user."
-                )
-
-        with get_db_session() as session:
-            new_task = Task(
-                title=title,
-                description=description,
-                due_date=parsed_date,
-                due_time=parsed_time,
-                duration_minutes=str(duration_minutes),
-                priority=task_priority,
-                status=TaskStatus.pending,
-            )
-            session.add(new_task)
-            session.flush()
-            task_dict = new_task.to_dict()
-
         return f"✓ Task added successfully!\n{json.dumps(task_dict, indent=2)}"
-
     except Exception as e:
         return f"✗ Error adding task: {str(e)}"
 
 
-# ---------------------------------------------------------------------------
-# Tool: Get Tasks
-# ---------------------------------------------------------------------------
 @tool
 def get_tasks(
     status: Optional[str] = None,
@@ -101,77 +78,46 @@ def get_tasks(
         upcoming_days: Show tasks due within the next N days.
     """
     try:
-        with get_db_session() as session:
-            query = session.query(Task)
+        tasks = list_task_records(
+            status=status,
+            priority=priority,
+            due_date=due_date,
+            upcoming_days=upcoming_days,
+        )
+        if not tasks:
+            return "No tasks found matching the given criteria."
 
-            if status:
-                try:
-                    query = query.filter(Task.status == TaskStatus(status.lower()))
-                except ValueError:
-                    pass
-
-            if priority:
-                try:
-                    query = query.filter(
-                        Task.priority == TaskPriority(priority.lower())
-                    )
-                except ValueError:
-                    pass
-
-            if due_date:
-                parsed = datetime.strptime(due_date, "%Y-%m-%d").date()
-                query = query.filter(Task.due_date == parsed)
-
-            if upcoming_days:
-                today = date.today()
-                end_date = today + timedelta(days=upcoming_days)
-                query = query.filter(
-                    and_(Task.due_date >= today, Task.due_date <= end_date)
-                )
-
-            # Order by due_date, then due_time
-            tasks = (
-                query.order_by(Task.due_date.asc().nullslast(), Task.due_time.asc().nullslast())
-                .all()
+        result = f"Found {len(tasks)} task(s):\n\n"
+        for t in tasks:
+            status_val = t["status"] or "pending"
+            priority_val = t["priority"] or "medium"
+            status_icon = (
+                "✓" if status_val == "completed" else
+                "▶" if status_val == "in_progress" else "○"
             )
+            priority_icon = (
+                "🔴" if priority_val == "high" else
+                "🟡" if priority_val == "medium" else "🟢"
+            )
+            result += (
+                f"{status_icon} {priority_icon} **{t['title']}**\n"
+                f"   ID: {t['id']}\n"
+                f"   Status: {status_val} | Priority: {priority_val}\n"
+            )
+            if t.get("description"):
+                result += f"   Description: {t['description']}\n"
+            if t.get("due_date"):
+                time_str = t["due_time"] or "no time set"
+                result += f"   Due: {t['due_date']} at {time_str}\n"
+            if t.get("duration_minutes"):
+                result += f"   Duration: {t['duration_minutes']} minutes\n"
+            result += "\n"
 
-            if not tasks:
-                return "No tasks found matching the given criteria."
-
-            result = f"Found {len(tasks)} task(s):\n\n"
-            for t in tasks:
-                status_icon = (
-                    "✓" if t.status == TaskStatus.completed else
-                    "▶" if t.status == TaskStatus.in_progress else "○"
-                )
-                priority_icon = (
-                    "🔴" if t.priority == TaskPriority.high else
-                    "🟡" if t.priority == TaskPriority.medium else "🟢"
-                )
-                result += (
-                    f"{status_icon} {priority_icon} **{t.title}**\n"
-                    f"   ID: {t.id}\n"
-                    f"   Status: {t.status.value} | Priority: {t.priority.value}\n"
-                )
-                if t.description:
-                    result += f"   Description: {t.description}\n"
-                if t.due_date:
-                    date_str = t.due_date.isoformat()
-                    time_str = t.due_time.isoformat() if t.due_time else "no time set"
-                    result += f"   Due: {date_str} at {time_str}\n"
-                if t.duration_minutes:
-                    result += f"   Duration: {t.duration_minutes} minutes\n"
-                result += "\n"
-
-            return result
-
+        return result
     except Exception as e:
         return f"✗ Error retrieving tasks: {str(e)}"
 
 
-# ---------------------------------------------------------------------------
-# Tool: Update Task
-# ---------------------------------------------------------------------------
 @tool
 def update_task(
     task_id: str,
@@ -196,58 +142,30 @@ def update_task(
         status: New status — 'pending', 'in_progress', or 'completed'.
     """
     try:
-        with get_db_session() as session:
-            task = session.query(Task).filter(Task.id == task_id).first()
-            if not task:
-                return f"✗ Task with ID '{task_id}' not found."
-
-            if title is not None:
-                task.title = title
-            if description is not None:
-                task.description = description
-            if due_date is not None:
-                task.due_date = datetime.strptime(due_date, "%Y-%m-%d").date()
-            if due_time is not None:
-                task.due_time = datetime.strptime(due_time, "%H:%M").time()
-            if duration_minutes is not None:
-                task.duration_minutes = str(duration_minutes)
-            if priority is not None:
-                try:
-                    task.priority = TaskPriority(priority.lower())
-                except ValueError:
-                    pass
-            if status is not None:
-                try:
-                    task.status = TaskStatus(status.lower())
-                except ValueError:
-                    pass
-
-            # Check conflicts if date/time changed
-            check_date = task.due_date
-            check_time = task.due_time
-            check_duration = int(task.duration_minutes) if task.duration_minutes else 60
-
-            if check_date and check_time:
-                conflict = _check_time_conflict(
-                    check_date, check_time, check_duration, exclude_id=task_id
-                )
-                if conflict:
-                    return (
-                        f"⚠ SCHEDULING CONFLICT DETECTED!\n{conflict}\n"
-                        f"The update was NOT applied. Suggest a different time."
-                    )
-
-            task.updated_at = datetime.utcnow()
-            session.flush()
-            return f"✓ Task updated successfully!\n{json.dumps(task.to_dict(), indent=2)}"
-
+        task_dict, conflict, code = update_task_record(
+            task_id=task_id,
+            title=title,
+            description=description,
+            due_date=due_date,
+            due_time=due_time,
+            duration_minutes=duration_minutes,
+            priority=priority,
+            status=status,
+        )
+        if code == "invalid_id":
+            return f"✗ Invalid task ID '{task_id}'."
+        if code == "not_found":
+            return f"✗ Task with ID '{task_id}' not found."
+        if code == "conflict":
+            return (
+                f"⚠ SCHEDULING CONFLICT DETECTED!\n{conflict}\n"
+                f"The update was NOT applied. Suggest a different time."
+            )
+        return f"✓ Task updated successfully!\n{json.dumps(task_dict, indent=2)}"
     except Exception as e:
         return f"✗ Error updating task: {str(e)}"
 
 
-# ---------------------------------------------------------------------------
-# Tool: Complete Task
-# ---------------------------------------------------------------------------
 @tool
 def complete_task(task_id: str) -> str:
     """Mark a task as completed.
@@ -256,24 +174,16 @@ def complete_task(task_id: str) -> str:
         task_id: The UUID of the task to mark as completed.
     """
     try:
-        with get_db_session() as session:
-            task = session.query(Task).filter(Task.id == task_id).first()
-            if not task:
-                return f"✗ Task with ID '{task_id}' not found."
-
-            task.status = TaskStatus.completed
-            task.updated_at = datetime.utcnow()
-            session.flush()
-
-            return f"✓ Task '{task.title}' marked as completed!"
-
+        task_dict, code = complete_task_record(task_id)
+        if code == "invalid_id":
+            return f"✗ Invalid task ID '{task_id}'."
+        if code == "not_found":
+            return f"✗ Task with ID '{task_id}' not found."
+        return f"✓ Task '{task_dict['title']}' marked as completed!"
     except Exception as e:
         return f"✗ Error completing task: {str(e)}"
 
 
-# ---------------------------------------------------------------------------
-# Tool: Delete Task
-# ---------------------------------------------------------------------------
 @tool
 def delete_task(task_id: str) -> str:
     """Delete a task from the task list.
@@ -282,23 +192,16 @@ def delete_task(task_id: str) -> str:
         task_id: The UUID of the task to delete.
     """
     try:
-        with get_db_session() as session:
-            task = session.query(Task).filter(Task.id == task_id).first()
-            if not task:
-                return f"✗ Task with ID '{task_id}' not found."
-
-            task_title = task.title
-            session.delete(task)
-
-            return f"✓ Task '{task_title}' has been deleted."
-
+        title, code = delete_task_record(task_id)
+        if code == "invalid_id":
+            return f"✗ Invalid task ID '{task_id}'."
+        if code == "not_found":
+            return f"✗ Task with ID '{task_id}' not found."
+        return f"✓ Task '{title}' has been deleted."
     except Exception as e:
         return f"✗ Error deleting task: {str(e)}"
 
 
-# ---------------------------------------------------------------------------
-# Tool: Check Conflicts
-# ---------------------------------------------------------------------------
 @tool
 def check_conflicts(
     due_date: str,
@@ -313,77 +216,22 @@ def check_conflicts(
         duration_minutes: Duration of the proposed task in minutes.
     """
     try:
-        parsed_date = datetime.strptime(due_date, "%Y-%m-%d").date()
-        parsed_time = datetime.strptime(due_time, "%H:%M").time()
+        parsed_date = parse_due_date(due_date)
+        parsed_time = parse_due_time(due_time)
+        if not parsed_date or not parsed_time:
+            return "✗ Both due_date (YYYY-MM-DD) and due_time (HH:MM) are required."
 
-        conflict = _check_time_conflict(parsed_date, parsed_time, duration_minutes)
+        with get_db_session() as session:
+            conflict = check_time_conflict(session, parsed_date, parsed_time, duration_minutes)
+
         if conflict:
             return f"⚠ CONFLICT FOUND:\n{conflict}"
-        else:
-            return (
-                f"✓ No conflicts! The time slot {due_date} at {due_time} "
-                f"({duration_minutes} min) is available."
-            )
-
+        return (
+            f"✓ No conflicts! The time slot {due_date} at {due_time} "
+            f"({duration_minutes} min) is available."
+        )
     except Exception as e:
         return f"✗ Error checking conflicts: {str(e)}"
 
 
-# ---------------------------------------------------------------------------
-# Internal: Conflict Detection
-# ---------------------------------------------------------------------------
-def _check_time_conflict(
-    check_date: date,
-    check_time: time,
-    duration_minutes: int,
-    exclude_id: Optional[str] = None,
-) -> Optional[str]:
-    """
-    Check if a proposed time slot overlaps with any existing task.
-    Returns a conflict description string, or None if no conflict.
-    """
-    proposed_start = datetime.combine(check_date, check_time)
-    proposed_end = proposed_start + timedelta(minutes=duration_minutes)
-
-    with get_db_session() as session:
-        # Get all tasks on the same date that have a time set and are not completed
-        query = session.query(Task).filter(
-            and_(
-                Task.due_date == check_date,
-                Task.due_time.isnot(None),
-                Task.status != TaskStatus.completed,
-            )
-        )
-
-        if exclude_id:
-            query = query.filter(Task.id != exclude_id)
-
-        tasks_on_day = query.all()
-
-        conflicts = []
-        for t in tasks_on_day:
-            task_start = datetime.combine(t.due_date, t.due_time)
-            task_duration = int(t.duration_minutes) if t.duration_minutes else 60
-            task_end = task_start + timedelta(minutes=task_duration)
-
-            # Check overlap: two intervals overlap if start1 < end2 AND start2 < end1
-            if proposed_start < task_end and task_start < proposed_end:
-                conflicts.append(
-                    f"  • '{t.title}' ({t.due_time.strftime('%H:%M')}"
-                    f"–{task_end.strftime('%H:%M')}, {task_duration}min)"
-                )
-
-        if conflicts:
-            return (
-                f"Time slot {check_time.strftime('%H:%M')}"
-                f"–{proposed_end.strftime('%H:%M')} "
-                f"conflicts with:\n" + "\n".join(conflicts)
-            )
-
-    return None
-
-
-# ---------------------------------------------------------------------------
-# All tools list (for binding to LLM)
-# ---------------------------------------------------------------------------
 task_tools = [add_task, get_tasks, update_task, complete_task, delete_task, check_conflicts]

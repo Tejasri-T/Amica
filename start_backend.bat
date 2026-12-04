@@ -32,4 +32,4 @@ echo [3/3] Starting backend server...
 echo.
 cd backend\server
 call ..\myenv\Scripts\activate
-python -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+python -m uvicorn main:app --host 0.0.0.0 --port 8000 --loop main:selector_loop_factory --reload
