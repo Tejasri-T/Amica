@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import calendar
 import enum
+import hashlib
+import json
 import os
 import re
 import uuid
@@ -58,6 +60,9 @@ DATABASE_URL_RAW = os.getenv(
 
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 DEFAULT_TIMEZONE = os.getenv("DEFAULT_TIMEZONE", "Asia/Kolkata")
+PROACTIVE_OVERLOAD_THRESHOLD_MINUTES = int(
+    os.getenv("PROACTIVE_OVERLOAD_THRESHOLD_MINUTES", "480")
+)
 
 ALLOWED_ORIGINS = [
     origin.strip()
@@ -1095,6 +1100,246 @@ def build_daily_snapshot(
             lines.append("  • None")
 
         return "\n".join(lines)
+
+
+def get_proactive_signals(
+    user_id: str = "default_user",
+    tz_name: Optional[str] = None,
+    now_utc: Optional[datetime] = None,
+    overload_threshold_minutes: Optional[int] = None,
+) -> dict:
+    """
+    Deterministically analyze open tasks for proactive briefing signals (0 LLM calls).
+    Evaluates overdue deadlines, upcoming deadlines (today or next 24h),
+    scheduled time overlaps (today/tomorrow), and daily workload overload.
+    """
+    scoped_user_id = (user_id or "default_user").strip() or "default_user"
+    tz, resolved_tz_name = resolve_timezone(tz_name=tz_name, user_id=scoped_user_id)
+
+    now_aware = now_utc or datetime.now(timezone.utc)
+    if now_aware.tzinfo is None:
+        now_aware = now_aware.replace(tzinfo=timezone.utc)
+    now_local = now_aware.astimezone(tz)
+    local_date = now_local.date()
+    tomorrow_local = local_date + timedelta(days=1)
+    next_24h_local = now_local + timedelta(hours=24)
+
+    threshold = max(
+        1,
+        int(
+            overload_threshold_minutes
+            if overload_threshold_minutes is not None
+            else PROACTIVE_OVERLOAD_THRESHOLD_MINUTES
+        ),
+    )
+
+    with get_db_session() as session:
+        open_tasks = (
+            session.query(Task)
+            .filter(Task.status != TaskStatus.completed)
+            .order_by(
+                Task.due_date.asc().nullslast(),
+                Task.due_time.asc().nullslast(),
+                Task.id.asc(),
+            )
+            .all()
+        )
+
+        overdue_tasks: list[dict] = []
+        upcoming_deadlines: list[dict] = []
+        scheduled_intervals: list[tuple[datetime, datetime, Task]] = []
+        today_total_minutes = 0
+        tomorrow_total_minutes = 0
+
+        for task in open_tasks:
+            sched_start: Optional[datetime] = None
+            sched_end: Optional[datetime] = None
+            sched_start_iso: Optional[str] = None
+            sched_end_iso: Optional[str] = None
+
+            if task.due_date is not None and task.due_time is not None:
+                sched_start = datetime.combine(task.due_date, task.due_time, tzinfo=tz)
+                duration = (
+                    max(1, int(task.duration_minutes))
+                    if task.duration_minutes is not None
+                    else 60
+                )
+                sched_end = sched_start + timedelta(minutes=duration)
+                sched_start_iso = sched_start.isoformat()
+                sched_end_iso = sched_end.isoformat()
+
+            task_payload = {
+                "task_id": str(task.id),
+                "title": task.title,
+                "due_date": task.due_date.isoformat() if task.due_date else None,
+                "due_time": task.due_time.strftime("%H:%M") if task.due_time else None,
+                "scheduled_start": sched_start_iso,
+                "scheduled_end": sched_end_iso,
+                "duration_minutes": (
+                    int(task.duration_minutes) if task.duration_minutes is not None else None
+                ),
+                "priority": task.priority.value if task.priority else "medium",
+                "status": task.status.value if task.status else "pending",
+            }
+
+            if task.due_date is not None:
+                if task.due_date < local_date:
+                    overdue_tasks.append(task_payload)
+                elif task.due_date == local_date or (
+                    task.due_date > local_date
+                    and sched_start is not None
+                    and sched_start <= next_24h_local
+                ):
+                    upcoming_deadlines.append(task_payload)
+
+                if task.due_date == local_date:
+                    today_total_minutes += (
+                        int(task.duration_minutes) if task.duration_minutes is not None else 0
+                    )
+                elif task.due_date == tomorrow_local:
+                    tomorrow_total_minutes += (
+                        int(task.duration_minutes) if task.duration_minutes is not None else 0
+                    )
+
+                if (
+                    task.due_date in (local_date, tomorrow_local)
+                    and sched_start is not None
+                    and sched_end is not None
+                ):
+                    scheduled_intervals.append((sched_start, sched_end, task))
+
+        scheduled_intervals.sort(key=lambda item: (item[0], str(item[2].id)))
+        overlaps: list[dict] = []
+        today_has_overlap = False
+        tomorrow_has_overlap = False
+
+        for i in range(len(scheduled_intervals)):
+            a_start, a_end, a_task = scheduled_intervals[i]
+            for j in range(i + 1, len(scheduled_intervals)):
+                b_start, b_end, b_task = scheduled_intervals[j]
+                if b_start >= a_end:
+                    break
+                if a_start < b_end and b_start < a_end:
+                    overlap_start = max(a_start, b_start)
+                    overlap_end = min(a_end, b_end)
+                    overlap_date = overlap_start.date()
+                    if (
+                        overlap_date == local_date
+                        or a_task.due_date == local_date
+                        or b_task.due_date == local_date
+                    ):
+                        today_has_overlap = True
+                    if (
+                        overlap_date == tomorrow_local
+                        or a_task.due_date == tomorrow_local
+                        or b_task.due_date == tomorrow_local
+                    ):
+                        tomorrow_has_overlap = True
+
+                    overlaps.append(
+                        {
+                            "task_a_id": str(a_task.id),
+                            "task_b_id": str(b_task.id),
+                            "task_a_title": a_task.title,
+                            "task_b_title": b_task.title,
+                            "date": overlap_date.isoformat(),
+                            "start": overlap_start.isoformat(),
+                            "end": overlap_end.isoformat(),
+                        }
+                    )
+
+    today_workload = {
+        "total_minutes": today_total_minutes,
+        "threshold_minutes": threshold,
+        "is_overloaded": (today_total_minutes > threshold) or today_has_overlap,
+    }
+    tomorrow_workload = {
+        "total_minutes": tomorrow_total_minutes,
+        "threshold_minutes": threshold,
+        "is_overloaded": (tomorrow_total_minutes > threshold) or tomorrow_has_overlap,
+    }
+
+    has_signals = bool(
+        overdue_tasks
+        or upcoming_deadlines
+        or overlaps
+        or today_workload["is_overloaded"]
+        or tomorrow_workload["is_overloaded"]
+    )
+
+    signal_items_for_hash = [
+        {
+            "signal_type": "overdue",
+            "task_id": item["task_id"],
+            "due_date": item["due_date"],
+            "scheduled_start": item["scheduled_start"],
+            "scheduled_end": item["scheduled_end"],
+            "status": item["status"],
+        }
+        for item in overdue_tasks
+    ] + [
+        {
+            "signal_type": "upcoming_deadline",
+            "task_id": item["task_id"],
+            "due_date": item["due_date"],
+            "scheduled_start": item["scheduled_start"],
+            "scheduled_end": item["scheduled_end"],
+            "status": item["status"],
+        }
+        for item in upcoming_deadlines
+    ]
+    signal_items_for_hash.sort(
+        key=lambda x: (
+            x["signal_type"],
+            x["task_id"],
+            x["due_date"] or "",
+            x["scheduled_start"] or "",
+            x["scheduled_end"] or "",
+            x["status"],
+        )
+    )
+
+    overlap_pairs_for_hash = sorted(
+        (
+            {
+                "task_a_id": o["task_a_id"],
+                "task_b_id": o["task_b_id"],
+                "start": o["start"],
+                "end": o["end"],
+            }
+            for o in overlaps
+        ),
+        key=lambda x: (x["task_a_id"], x["task_b_id"], x["start"], x["end"]),
+    )
+
+    canonical_payload = {
+        "local_date": local_date.isoformat(),
+        "signals": signal_items_for_hash,
+        "overlaps": overlap_pairs_for_hash,
+        "today_workload": {
+            "total_minutes": today_workload["total_minutes"],
+            "is_overloaded": today_workload["is_overloaded"],
+        },
+        "tomorrow_workload": {
+            "total_minutes": tomorrow_workload["total_minutes"],
+            "is_overloaded": tomorrow_workload["is_overloaded"],
+        },
+    }
+    signal_fingerprint = hashlib.sha256(
+        json.dumps(canonical_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+    return {
+        "has_signals": has_signals,
+        "signal_fingerprint": signal_fingerprint,
+        "local_date": local_date.isoformat(),
+        "timezone": resolved_tz_name,
+        "overdue_tasks": overdue_tasks,
+        "upcoming_deadlines": upcoming_deadlines,
+        "overlaps": overlaps,
+        "today_workload": today_workload,
+        "tomorrow_workload": tomorrow_workload,
+    }
 
 
 def delete_task_record(task_id: str) -> tuple[Optional[str], str]:

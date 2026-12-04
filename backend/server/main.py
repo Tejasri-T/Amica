@@ -6,8 +6,11 @@ Serves the async LangGraph chat agent and task management REST API.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
+import time
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Optional
@@ -15,9 +18,12 @@ from typing import Optional
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel
 
+import agent
 from agent import (
+    clear_thread_history,
     get_thread_history,
     initialize_graph,
     run_agent,
@@ -29,6 +35,8 @@ from database import (
     complete_task_record,
     delete_memory,
     delete_task_record,
+    get_memory_summary,
+    get_proactive_signals,
     init_db,
     list_memories,
     list_task_records,
@@ -43,6 +51,356 @@ from memory_tools import (
 )
 
 logger = logging.getLogger("amica.api")
+
+_BRIEFING_CACHE_TTL_SECONDS = 1800.0
+_BRIEFING_CACHE_MAX_ENTRIES = 256
+BRIEFING_LLM_TIMEOUT_SECONDS = 15.0
+
+# Lightweight in-memory TTL cache for proactive briefings keyed by
+# (user_id, signal_fingerprint, memory_hash). Designed for single-worker mode.
+_briefing_cache: OrderedDict[tuple[str, str, str], tuple[float, dict]] = OrderedDict()
+
+
+def clear_briefing_cache() -> None:
+    """Clear the in-memory briefing cache (used in tests)."""
+    _briefing_cache.clear()
+
+
+_CHAT_IDEMPOTENCY_TTL_SECONDS = 600.0
+_CHAT_IDEMPOTENCY_MAX_ENTRIES = 1024
+
+# Lightweight in-memory TTL cache for atomic chat request idempotency.
+# Limitation: Designed for Amica's current single-worker architecture; this cache
+# is not durable across server restarts and is not shared across multiple workers.
+_chat_idempotency_cache: OrderedDict[tuple[str, str], dict] = OrderedDict()
+_chat_idempotency_lock: Optional[asyncio.Lock] = None
+_chat_idempotency_lock_loop: Optional[asyncio.AbstractEventLoop] = None
+
+
+def _get_chat_idempotency_lock() -> asyncio.Lock:
+    """Return the asyncio.Lock bound to the current running event loop."""
+    global _chat_idempotency_lock, _chat_idempotency_lock_loop
+    loop = asyncio.get_running_loop()
+    if _chat_idempotency_lock is None or _chat_idempotency_lock_loop is not loop:
+        _chat_idempotency_lock = asyncio.Lock()
+        _chat_idempotency_lock_loop = loop
+    return _chat_idempotency_lock
+
+
+def clear_chat_idempotency_cache() -> None:
+    """Clear the in-memory chat idempotency cache (used in tests)."""
+    _chat_idempotency_cache.clear()
+
+
+def _prune_chat_idempotency_cache(now_mono: float) -> None:
+    """Remove expired completed entries and enforce max cache size."""
+    expired_keys = [
+        key
+        for key, entry in _chat_idempotency_cache.items()
+        if entry.get("status") == "completed"
+        and (now_mono - entry.get("updated_at", 0.0)) >= _CHAT_IDEMPOTENCY_TTL_SECONDS
+    ]
+    for key in expired_keys:
+        _chat_idempotency_cache.pop(key, None)
+
+    while len(_chat_idempotency_cache) > _CHAT_IDEMPOTENCY_MAX_ENTRIES:
+        oldest_key, oldest_entry = next(iter(_chat_idempotency_cache.items()))
+        if oldest_entry.get("status") == "in_progress":
+            break
+        _chat_idempotency_cache.pop(oldest_key, None)
+
+
+def _normalize_request_id(request_id: Optional[str]) -> Optional[str]:
+    if request_id is None:
+        return None
+    cleaned = request_id.strip()
+    return cleaned or None
+
+
+async def _reserve_chat_request(
+    user_id: str,
+    request_id: Optional[str],
+) -> tuple[Optional[tuple[str, str]], Optional[dict]]:
+    """
+    Atomically check and reserve an idempotency slot for `request_id`.
+    Returns (cache_key, cached_response_dict_or_None).
+    Raises HTTPException(409) if an identical request_id is currently in progress.
+    """
+    norm_id = _normalize_request_id(request_id)
+    if norm_id is None:
+        return None, None
+
+    cache_key = (user_id, norm_id)
+    async with _get_chat_idempotency_lock():
+        now_mono = time.monotonic()
+        _prune_chat_idempotency_cache(now_mono)
+
+        existing = _chat_idempotency_cache.get(cache_key)
+        if existing is not None:
+            if existing["status"] == "completed":
+                _chat_idempotency_cache.move_to_end(cache_key)
+                return cache_key, dict(existing["response"])
+            if existing["status"] == "in_progress":
+                raise HTTPException(
+                    status_code=409,
+                    detail="A request with this request_id is already in progress",
+                )
+
+        _chat_idempotency_cache[cache_key] = {
+            "status": "in_progress",
+            "response": None,
+            "updated_at": now_mono,
+        }
+        return cache_key, None
+
+
+async def _complete_chat_request(
+    cache_key: Optional[tuple[str, str]],
+    response_payload: dict,
+) -> None:
+    """Mark a reserved idempotency slot as completed with its final response."""
+    if cache_key is None:
+        return
+    async with _get_chat_idempotency_lock():
+        _chat_idempotency_cache[cache_key] = {
+            "status": "completed",
+            "response": dict(response_payload),
+            "updated_at": time.monotonic(),
+        }
+        _chat_idempotency_cache.move_to_end(cache_key)
+        _prune_chat_idempotency_cache(time.monotonic())
+
+
+async def _release_chat_request(cache_key: Optional[tuple[str, str]]) -> None:
+    """Release an unfinished in-progress idempotency slot so a retry can proceed."""
+    if cache_key is None:
+        return
+    async with _get_chat_idempotency_lock():
+        existing = _chat_idempotency_cache.get(cache_key)
+        if existing is not None and existing.get("status") == "in_progress":
+            _chat_idempotency_cache.pop(cache_key, None)
+
+
+def _get_cached_briefing(cache_key: tuple[str, str, str]) -> Optional[dict]:
+    entry = _briefing_cache.get(cache_key)
+    if entry is None:
+        return None
+    cached_at, payload = entry
+    if (time.monotonic() - cached_at) >= _BRIEFING_CACHE_TTL_SECONDS:
+        _briefing_cache.pop(cache_key, None)
+        return None
+    _briefing_cache.move_to_end(cache_key)
+    return dict(payload)
+
+
+def _set_cached_briefing(cache_key: tuple[str, str, str], payload: dict) -> None:
+    if cache_key in _briefing_cache:
+        _briefing_cache.move_to_end(cache_key)
+    _briefing_cache[cache_key] = (time.monotonic(), dict(payload))
+    while len(_briefing_cache) > _BRIEFING_CACHE_MAX_ENTRIES:
+        _briefing_cache.popitem(last=False)
+
+
+def _build_briefing_items(signals: dict) -> list[dict]:
+    """Convert deterministic proactive signals into structured frontend-friendly items."""
+    items: list[dict] = []
+    local_date = signals.get("local_date")
+
+    for t in signals.get("overdue_tasks") or []:
+        time_part = f" at {t['due_time']}" if t.get("due_time") else ""
+        items.append(
+            {
+                "type": "overdue",
+                "task_id": t["task_id"],
+                "title": t["title"],
+                "due_date": t.get("due_date"),
+                "due_time": t.get("due_time"),
+                "priority": t.get("priority"),
+                "status": t.get("status"),
+                "message": f"Overdue: '{t['title']}' (due {t.get('due_date')}{time_part})",
+            }
+        )
+
+    for t in signals.get("upcoming_deadlines") or []:
+        time_part = f" at {t['due_time']}" if t.get("due_time") else ""
+        when_label = "today" if t.get("due_date") == local_date else "within 24h"
+        items.append(
+            {
+                "type": "upcoming_deadline",
+                "task_id": t["task_id"],
+                "title": t["title"],
+                "due_date": t.get("due_date"),
+                "due_time": t.get("due_time"),
+                "priority": t.get("priority"),
+                "status": t.get("status"),
+                "message": f"Due {when_label}: '{t['title']}' ({t.get('due_date')}{time_part})",
+            }
+        )
+
+    for o in signals.get("overlaps") or []:
+        items.append(
+            {
+                "type": "overlap",
+                "task_ids": [o["task_a_id"], o["task_b_id"]],
+                "titles": [o["task_a_title"], o["task_b_title"]],
+                "date": o.get("date"),
+                "start": o.get("start"),
+                "end": o.get("end"),
+                "message": (
+                    f"Schedule overlap on {o.get('date')}: "
+                    f"'{o['task_a_title']}' and '{o['task_b_title']}'"
+                ),
+            }
+        )
+
+    for day_key, day_label in (("today_workload", "today"), ("tomorrow_workload", "tomorrow")):
+        wl = signals.get(day_key) or {}
+        if wl.get("is_overloaded"):
+            items.append(
+                {
+                    "type": "overloaded_day",
+                    "day": day_label,
+                    "total_minutes": wl.get("total_minutes", 0),
+                    "threshold_minutes": wl.get("threshold_minutes", 480),
+                    "message": (
+                        f"{day_label.capitalize()}'s schedule is overloaded "
+                        f"({wl.get('total_minutes', 0)} min scheduled vs "
+                        f"{wl.get('threshold_minutes', 480)} min threshold)"
+                    ),
+                }
+            )
+
+    return items
+
+
+def _build_fallback_suggestions(signals: dict) -> list[str]:
+    """Build deterministic quick-action chat suggestions from proactive signals."""
+    suggestions: list[str] = []
+    today_wl = signals.get("today_workload") or {}
+    tomorrow_wl = signals.get("tomorrow_workload") or {}
+
+    if signals.get("overlaps") or today_wl.get("is_overloaded"):
+        suggestions.append("Help me reschedule today")
+    if signals.get("overdue_tasks"):
+        suggestions.append("Review my overdue tasks")
+    if signals.get("upcoming_deadlines"):
+        suggestions.append("Prioritize today's deadlines")
+    if tomorrow_wl.get("is_overloaded") and len(suggestions) < 3:
+        suggestions.append("Balance tomorrow's schedule")
+    return suggestions[:3]
+
+
+def _build_fallback_briefing(signals: dict) -> tuple[str, list[str]]:
+    """Build a deterministic summary and suggestions when the LLM is unavailable."""
+    parts: list[str] = []
+    n_overdue = len(signals.get("overdue_tasks") or [])
+    n_upcoming = len(signals.get("upcoming_deadlines") or [])
+    n_overlaps = len(signals.get("overlaps") or [])
+    today_wl = signals.get("today_workload") or {}
+    tomorrow_wl = signals.get("tomorrow_workload") or {}
+
+    if n_overdue:
+        parts.append(f"{n_overdue} overdue task{'s' if n_overdue != 1 else ''}")
+    if n_upcoming:
+        parts.append(f"{n_upcoming} upcoming deadline{'s' if n_upcoming != 1 else ''}")
+    if n_overlaps:
+        parts.append(f"{n_overlaps} schedule overlap{'s' if n_overlaps != 1 else ''}")
+    if today_wl.get("is_overloaded") and today_wl.get("total_minutes", 0) > today_wl.get(
+        "threshold_minutes", 480
+    ):
+        parts.append("an overloaded schedule today")
+    if tomorrow_wl.get("is_overloaded") and tomorrow_wl.get("total_minutes", 0) > tomorrow_wl.get(
+        "threshold_minutes", 480
+    ):
+        parts.append("an overloaded schedule tomorrow")
+
+    if not parts:
+        summary = "You have upcoming schedule items that need your attention."
+    elif len(parts) == 1:
+        summary = f"You have {parts[0]}."
+    else:
+        summary = f"You have {', '.join(parts[:-1])} and {parts[-1]}."
+
+    return summary, _build_fallback_suggestions(signals)
+
+
+def _parse_briefing_llm_output(raw_text: str, signals: dict) -> tuple[str, list[str]]:
+    """Parse JSON {summary, suggestions} from LLM output, falling back gracefully."""
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+
+    fallback_suggestions = _build_fallback_suggestions(signals)
+    try:
+        parsed = json.loads(cleaned)
+        if isinstance(parsed, dict):
+            summary = str(parsed.get("summary") or "").strip()
+            raw_suggestions = parsed.get("suggestions")
+            suggestions: list[str] = []
+            if isinstance(raw_suggestions, list):
+                for item in raw_suggestions:
+                    text = str(item or "").strip()
+                    if text and text not in suggestions:
+                        suggestions.append(text)
+                    if len(suggestions) >= 3:
+                        break
+            if summary:
+                return summary, (suggestions or fallback_suggestions)
+    except Exception:
+        pass
+
+    if cleaned:
+        return cleaned, fallback_suggestions
+    raise ValueError("Empty briefing response from LLM")
+
+
+async def _generate_llm_briefing(signals: dict, memory_summary: str) -> tuple[str, list[str]]:
+    """Invoke unbound base LLM (no tools) to summarize proactive signals."""
+    llm = agent.get_base_llm()
+    memory_block = (
+        memory_summary.strip()
+        if memory_summary and memory_summary.strip()
+        else "(No saved personal memories yet.)"
+    )
+    compact_signals = {
+        "local_date": signals.get("local_date"),
+        "timezone": signals.get("timezone"),
+        "overdue_tasks": signals.get("overdue_tasks", []),
+        "upcoming_deadlines": signals.get("upcoming_deadlines", []),
+        "overlaps": signals.get("overlaps", []),
+        "today_workload": signals.get("today_workload", {}),
+        "tomorrow_workload": signals.get("tomorrow_workload", {}),
+    }
+
+    messages = [
+        SystemMessage(
+            content=(
+                "You are Amica's proactive briefing assistant. Summarize the user's "
+                "schedule signals warmly and concisely in 1-3 sentences, and suggest 1-3 "
+                "short actionable follow-up prompts the user can click. Never claim to "
+                "have modified, completed, or rescheduled any tasks.\n"
+                'Respond strictly as JSON: {"summary": "...", "suggestions": ["...", "..."]}'
+            )
+        ),
+        HumanMessage(
+            content=(
+                f"Known User Context:\n{memory_block}\n\n"
+                f"Deterministic Schedule Signals:\n{json.dumps(compact_signals)}"
+            )
+        ),
+    ]
+
+    response = await asyncio.wait_for(
+        llm.ainvoke(messages),
+        timeout=BRIEFING_LLM_TIMEOUT_SECONDS,
+    )
+    raw_text = agent.extract_text_content(getattr(response, "content", response))
+    return _parse_briefing_llm_output(raw_text, signals)
 
 
 def selector_loop_factory() -> asyncio.AbstractEventLoop:
@@ -118,6 +476,7 @@ app.add_middleware(
 class ChatRequest(BaseModel):
     message: str
     thread_id: Optional[str] = "default"
+    request_id: Optional[str] = None
 
 
 class ChatResponse(BaseModel):
@@ -150,6 +509,62 @@ async def health():
     return {"status": "healthy", "timestamp": _iso_now()}
 
 
+@app.get("/briefing")
+async def get_briefing(
+    tz_name: Optional[str] = Query(default=None),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Return a deterministic-first proactive briefing with memory-aware caching."""
+    try:
+        signals = get_proactive_signals(user_id=user_id, tz_name=tz_name)
+    except Exception:
+        logger.exception("Database error during GET /briefing")
+        raise HTTPException(status_code=500, detail="Database error")
+
+    if not signals.get("has_signals"):
+        return {
+            "has_briefing": False,
+            "signal_fingerprint": None,
+            "items": [],
+            "summary": None,
+            "suggestions": [],
+        }
+
+    signal_fingerprint = signals["signal_fingerprint"]
+    try:
+        memory_summary = get_memory_summary(user_id=user_id, max_chars=1500)
+    except Exception:
+        logger.warning("Failed to fetch memory summary for briefing; continuing without memory")
+        memory_summary = ""
+
+    memory_hash = hashlib.sha256(memory_summary.encode("utf-8")).hexdigest()
+    cache_key = (user_id, signal_fingerprint, memory_hash)
+
+    cached = _get_cached_briefing(cache_key)
+    if cached is not None:
+        return cached
+
+    items = _build_briefing_items(signals)
+    llm_succeeded = False
+    try:
+        summary, suggestions = await _generate_llm_briefing(signals, memory_summary)
+        llm_succeeded = True
+    except Exception:
+        logger.warning("LLM briefing generation failed; using deterministic fallback", exc_info=True)
+        summary, suggestions = _build_fallback_briefing(signals)
+
+    payload = {
+        "has_briefing": True,
+        "signal_fingerprint": signal_fingerprint,
+        "items": items,
+        "summary": summary,
+        "suggestions": suggestions,
+    }
+    if llm_succeeded:
+        _set_cached_briefing(cache_key, payload)
+    return payload
+
+
 # ---------------------------------------------------------------------------
 # Chat Routes
 # ---------------------------------------------------------------------------
@@ -159,32 +574,42 @@ async def chat(
     background_tasks: BackgroundTasks,
     user_id: str = Depends(get_current_user_id),
 ):
-    """Send a message to Amica and get a response."""
+    """Send a message to Amica and get a response (with atomic request_id idempotency)."""
     if not request.message.strip():
         raise HTTPException(status_code=400, detail="Message cannot be empty")
 
+    cache_key, cached_response = await _reserve_chat_request(user_id, request.request_id)
+    if cached_response is not None:
+        return ChatResponse(**cached_response)
+
     thread_id = request.thread_id or "default"
-    prev_assistant_question = await _resolve_prev_assistant_question(
-        request.message, thread_id
-    )
     token = current_user_id_var.set(user_id)
+    completed = False
     try:
+        prev_assistant_question = await _resolve_prev_assistant_question(
+            request.message, thread_id
+        )
         response = await run_agent(request.message, thread_id=thread_id)
+        payload = {
+            "response": response,
+            "timestamp": _iso_now(),
+            "thread_id": thread_id,
+        }
+        await _complete_chat_request(cache_key, payload)
+        completed = True
         background_tasks.add_task(
             run_background_memory_extraction,
             request.message,
             user_id=user_id,
             prev_assistant_question=prev_assistant_question,
         )
-        return ChatResponse(
-            response=response,
-            timestamp=_iso_now(),
-            thread_id=thread_id,
-        )
+        return ChatResponse(**payload)
     except Exception:
         logger.exception("Agent error during /chat")
         raise HTTPException(status_code=500, detail="Failed to generate response")
     finally:
+        if not completed:
+            await _release_chat_request(cache_key)
         current_user_id_var.reset(token)
 
 
@@ -198,28 +623,63 @@ async def chat_stream(
     if not request.message.strip():
         raise HTTPException(status_code=400, detail="Message cannot be empty")
 
+    cache_key, cached_response = await _reserve_chat_request(user_id, request.request_id)
+    if cached_response is not None:
+        async def cached_event_generator():
+            cached_text = cached_response.get("response") or ""
+            if cached_text:
+                yield f"data: {json.dumps({'token': cached_text})}\n\n"
+            yield (
+                f"data: {json.dumps({'done': True, 'timestamp': cached_response.get('timestamp', _iso_now()), 'thread_id': cached_response.get('thread_id', request.thread_id or 'default')})}\n\n"
+            )
+
+        return StreamingResponse(
+            cached_event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     thread_id = request.thread_id or "default"
-    prev_assistant_question = await _resolve_prev_assistant_question(
-        request.message, thread_id
-    )
 
     async def event_generator():
         token = current_user_id_var.set(user_id)
+        completed = False
+        chunks: list[str] = []
         try:
+            prev_assistant_question = await _resolve_prev_assistant_question(
+                request.message, thread_id
+            )
             async for chunk in stream_agent(request.message, thread_id=thread_id):
+                chunks.append(chunk)
                 yield f"data: {json.dumps({'token': chunk})}\n\n"
 
+            ts = _iso_now()
+            await _complete_chat_request(
+                cache_key,
+                {
+                    "response": "".join(chunks),
+                    "timestamp": ts,
+                    "thread_id": thread_id,
+                },
+            )
+            completed = True
             background_tasks.add_task(
                 run_background_memory_extraction,
                 request.message,
                 user_id=user_id,
                 prev_assistant_question=prev_assistant_question,
             )
-            yield f"data: {json.dumps({'done': True, 'timestamp': _iso_now(), 'thread_id': thread_id})}\n\n"
+            yield f"data: {json.dumps({'done': True, 'timestamp': ts, 'thread_id': thread_id})}\n\n"
         except Exception:
             logger.exception("Streaming error during /chat/stream")
             yield f"data: {json.dumps({'error': 'Unable to complete streamed response'})}\n\n"
         finally:
+            if not completed:
+                await _release_chat_request(cache_key)
             current_user_id_var.reset(token)
 
     return StreamingResponse(
@@ -249,6 +709,23 @@ async def get_chat_history(
     except Exception:
         logger.exception("Error retrieving chat history for thread_id=%s", thread_id)
         raise HTTPException(status_code=500, detail="Failed to load chat history")
+
+
+@app.delete("/chat/history/{thread_id}")
+async def delete_chat_history(
+    thread_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Explicitly clear checkpointed conversation history for the given thread."""
+    if not thread_id.strip():
+        raise HTTPException(status_code=400, detail="Invalid thread ID")
+
+    try:
+        await clear_thread_history(thread_id)
+        return {"thread_id": thread_id, "cleared": True}
+    except Exception:
+        logger.exception("Error clearing chat history for thread_id=%s", thread_id)
+        raise HTTPException(status_code=500, detail="Failed to clear chat history")
 
 
 # ---------------------------------------------------------------------------
