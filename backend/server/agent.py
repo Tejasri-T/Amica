@@ -7,8 +7,10 @@ backed by PostgreSQL checkpointing (with in-memory fallback).
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 import sys
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Any, AsyncIterator, Literal, Optional, Sequence, TypedDict
 
 from langchain_core.messages import (
@@ -34,13 +36,24 @@ from psycopg_pool import AsyncConnectionPool
 from database import (
     DATABASE_URL_RAW,
     GEMINI_MODEL,
+    Task,
+    TaskDependency,
+    TaskStatus,
+    get_db_session,
     get_memory_summary,
+    list_memories,
+    parse_uuid,
     resolve_timezone,
 )
 from memory_tools import current_user_id_var, get_scoped_user_id
 from skills import (
+    _ALLERGEN_SYNONYMS,
+    _NUT_OR_PLANT_BUTTER_RE,
+    _PLANT_MILK_RE,
     CORE_TOOLS,
     SKILL_REGISTRY,
+    _extract_allergens_from_memory,
+    _singularize_term,
     get_skill_instructions,
     get_tools_for_skills,
 )
@@ -93,6 +106,7 @@ class AgentState(TypedDict):
     plan_steps: list[dict]
     mutated_state: bool
     verify_attempts: int
+    verification_result: Optional[dict[str, Any]]
 
 
 # ---------------------------------------------------------------------------
@@ -331,6 +345,7 @@ def prepare_context(state: AgentState) -> dict[str, Any]:
         "plan_steps": [],
         "mutated_state": False,
         "verify_attempts": 0,
+        "verification_result": None,
     }
 
 
@@ -428,11 +443,512 @@ async def tool_executor(
     return result
 
 
-def should_continue(state: AgentState) -> Literal["tool_executor", "__end__"]:
-    """Route to tool_executor if the latest AI message requests tool calls."""
+_CONFIRMATION_PROMPT_RE = re.compile(
+    r"\b(overlap|conflict|reschedul\w*|move|keep\s+both|would\s+you\s+like|"
+    r"do\s+you\s+want|which\s+time|prefer|confirm|adjust)\b",
+    re.IGNORECASE,
+)
+
+_ALLERGEN_NEGATION_PREFIX = (
+    r"\b(?:no|without|avoid|avoiding|skip|skipping|free\s+of|exclude|excluding|"
+    r"allergic\s+to|allergy\s+to|allergies\s+to|intolerant\s+to|intolerance\s+to)\s+(?:any\s+)?"
+)
+
+
+def _get_current_turn_messages(messages: Sequence[BaseMessage]) -> list[BaseMessage]:
+    """Return messages belonging to the current turn (after the latest real user message)."""
+    msg_list = list(messages or [])
+    last_user_idx = -1
+    for idx in range(len(msg_list) - 1, -1, -1):
+        msg = msg_list[idx]
+        if isinstance(msg, HumanMessage) and getattr(msg, "name", None) != "verify_plan":
+            last_user_idx = idx
+            break
+    if last_user_idx == -1:
+        return msg_list
+    return msg_list[last_user_idx + 1 :]
+
+
+def _extract_draft_response_text(turn_messages: Sequence[BaseMessage]) -> str:
+    """Return the latest assistant draft text in the current turn."""
+    for msg in reversed(turn_messages):
+        if isinstance(msg, AIMessage):
+            return extract_text_content(msg.content).strip()
+    return ""
+
+
+def _draft_requests_user_confirmation(draft_text: str) -> bool:
+    """Return True when the assistant draft explicitly asks the user to resolve/confirm a conflict."""
+    if not draft_text or "?" not in draft_text:
+        return False
+    return bool(_CONFIRMATION_PROMPT_RE.search(draft_text))
+
+
+def _extract_affected_task_ids(turn_messages: Sequence[BaseMessage]) -> set[str]:
+    """Collect task UUID strings touched by task write tools during the current turn."""
+    affected: set[str] = set()
+    for msg in turn_messages:
+        if isinstance(msg, AIMessage):
+            for tc in getattr(msg, "tool_calls", None) or []:
+                if tc.get("name") in WRITE_TASK_TOOLS:
+                    tid = (tc.get("args") or {}).get("task_id")
+                    if tid and parse_uuid(str(tid)) is not None:
+                        affected.add(str(parse_uuid(str(tid))))
+        elif isinstance(msg, ToolMessage) and getattr(msg, "name", None) in WRITE_TASK_TOOLS:
+            if getattr(msg, "status", None) == "error":
+                continue
+            text = extract_text_content(msg.content).strip()
+            if not text.startswith("✓") or "\n" not in text:
+                continue
+            _, json_part = text.split("\n", 1)
+            try:
+                payload = json.loads(json_part)
+            except Exception:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            for candidate in (
+                (payload.get("task") or {}).get("id")
+                if isinstance(payload.get("task"), dict)
+                else None,
+                payload.get("id"),
+                (payload.get("spawned_task") or {}).get("id")
+                if isinstance(payload.get("spawned_task"), dict)
+                else None,
+            ):
+                parsed = parse_uuid(str(candidate)) if candidate else None
+                if parsed is not None:
+                    affected.add(str(parsed))
+    return affected
+
+
+def _check_schedule_overlaps(
+    session,
+    today_local: date,
+    affected_task_ids: set[str],
+    mutated_state: bool,
+    draft_text: str,
+) -> list[dict[str, Any]]:
+    """Detect overlapping time windows among today's or turn-affected scheduled open tasks."""
+    scheduled_open = (
+        session.query(Task)
+        .filter(
+            Task.status != TaskStatus.completed,
+            Task.due_date.isnot(None),
+            Task.due_time.isnot(None),
+        )
+        .order_by(Task.due_date.asc(), Task.due_time.asc(), Task.id.asc())
+        .all()
+    )
+    if len(scheduled_open) < 2:
+        return []
+
+    affected_uuids = {
+        uid for uid in (parse_uuid(tid) for tid in affected_task_ids) if uid is not None
+    }
+    if affected_uuids:
+        affected_dates = {
+            t.due_date for t in scheduled_open if t.id in affected_uuids and t.due_date is not None
+        }
+        target_dates = {today_local} | affected_dates
+        candidates = [t for t in scheduled_open if t.due_date in target_dates]
+    elif mutated_state:
+        candidates = list(scheduled_open)
+    else:
+        candidates = [t for t in scheduled_open if t.due_date >= today_local]
+
+    if len(candidates) < 2:
+        return []
+
+    intervals: list[tuple[datetime, datetime, Task]] = []
+    for task in candidates:
+        start_dt = datetime.combine(task.due_date, task.due_time)
+        duration = max(1, int(task.duration_minutes)) if task.duration_minutes else 60
+        end_dt = start_dt + timedelta(minutes=duration)
+        intervals.append((start_dt, end_dt, task))
+
+    intervals.sort(key=lambda item: (item[0], str(item[2].id)))
+    needs_user_confirmation = _draft_requests_user_confirmation(draft_text)
+
+    issues: list[dict[str, Any]] = []
+    for i in range(len(intervals)):
+        a_start, a_end, a_task = intervals[i]
+        for j in range(i + 1, len(intervals)):
+            b_start, b_end, b_task = intervals[j]
+            if b_start >= a_end:
+                break
+            if a_start < b_end and b_start < a_end:
+                overlap_start = max(a_start, b_start)
+                overlap_end = min(a_end, b_end)
+                issues.append(
+                    {
+                        "type": "schedule_overlap",
+                        "task_ids": [str(a_task.id), str(b_task.id)],
+                        "severity": "warning" if needs_user_confirmation else "error",
+                        "requires_user_input": needs_user_confirmation,
+                        "message": (
+                            f"Tasks '{a_task.title}' and '{b_task.title}' overlap on "
+                            f"{overlap_start.date().isoformat()} between "
+                            f"{overlap_start.strftime('%H:%M')} and {overlap_end.strftime('%H:%M')}."
+                        ),
+                    }
+                )
+    return issues
+
+
+def _check_dependency_schedule_order(session) -> list[dict[str, Any]]:
+    """Flag scheduled tasks that start before an incomplete scheduled dependency ends."""
+    edges = session.query(TaskDependency.task_id, TaskDependency.depends_on_task_id).all()
+    if not edges:
+        return []
+
+    involved_ids = {tid for pair in edges for tid in pair}
+    tasks_by_id = {
+        t.id: t for t in session.query(Task).filter(Task.id.in_(involved_ids)).all()
+    }
+
+    issues: list[dict[str, Any]] = []
+    for child_id, parent_id in sorted(edges, key=lambda pair: (str(pair[0]), str(pair[1]))):
+        child = tasks_by_id.get(child_id)
+        parent = tasks_by_id.get(parent_id)
+        if child is None or parent is None:
+            continue
+        if child.status == TaskStatus.completed or parent.status == TaskStatus.completed:
+            continue
+        if parent.due_date is None or parent.due_time is None:
+            continue
+
+        parent_start = datetime.combine(parent.due_date, parent.due_time)
+        parent_dur = max(1, int(parent.duration_minutes)) if parent.duration_minutes else 60
+        parent_end = parent_start + timedelta(minutes=parent_dur)
+
+        if child.due_date is not None and child.due_time is not None:
+            child_start = datetime.combine(child.due_date, child.due_time)
+            if child_start < parent_end:
+                issues.append(
+                    {
+                        "type": "dependency_order",
+                        "task_ids": [str(child.id), str(parent.id)],
+                        "severity": "error",
+                        "requires_user_input": False,
+                        "message": (
+                            f"Dependent task '{child.title}' "
+                            f"({child_start.strftime('%Y-%m-%d %H:%M')}) starts before "
+                            f"incomplete prerequisite '{parent.title}' ends "
+                            f"({parent_end.strftime('%Y-%m-%d %H:%M')})."
+                        ),
+                    }
+                )
+        elif child.due_date is not None and child.due_date < parent.due_date:
+            issues.append(
+                {
+                    "type": "dependency_order",
+                    "task_ids": [str(child.id), str(parent.id)],
+                    "severity": "error",
+                    "requires_user_input": False,
+                    "message": (
+                        f"Dependent task '{child.title}' ({child.due_date.isoformat()}) is "
+                        f"scheduled on an earlier date than incomplete prerequisite "
+                        f"'{parent.title}' ({parent.due_date.isoformat()})."
+                    ),
+                }
+            )
+    return issues
+
+
+def _parse_meal_tool_outputs(turn_messages: Sequence[BaseMessage]) -> list[dict[str, Any]]:
+    """Extract structured dicts from validate_meal_ingredients ToolMessages in the turn."""
+    outputs: list[dict[str, Any]] = []
+    for msg in turn_messages:
+        if (
+            isinstance(msg, ToolMessage)
+            and getattr(msg, "name", None) == "validate_meal_ingredients"
+            and getattr(msg, "status", None) != "error"
+        ):
+            if isinstance(msg.content, dict):
+                outputs.append(msg.content)
+                continue
+            raw_text = extract_text_content(msg.content).strip()
+            if not raw_text:
+                continue
+            try:
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, dict):
+                    outputs.append(parsed)
+            except Exception:
+                continue
+    return outputs
+
+
+def _scan_draft_text_for_allergens(draft_text: str, allergen_terms: Sequence[str]) -> list[str]:
+    """Scan draft response text for non-negated mentions of user allergens."""
+    if not draft_text or not allergen_terms:
+        return []
+
+    expanded: list[tuple[str, str, list[str]]] = []
+    all_stems: list[str] = []
+    seen_all_stems: set[str] = set()
+    for allergen in allergen_terms:
+        allergen_stem = _singularize_term(allergen)
+        candidates = [allergen, *_ALLERGEN_SYNONYMS.get(allergen_stem, ())]
+        cand_stems: list[str] = []
+        for candidate in candidates:
+            cand_stem = _singularize_term(candidate)
+            if cand_stem:
+                cand_stems.append(cand_stem)
+                if cand_stem not in seen_all_stems:
+                    seen_all_stems.add(cand_stem)
+                    all_stems.append(cand_stem)
+        expanded.append((allergen, allergen_stem, cand_stems))
+
+    if not all_stems:
+        return []
+
+    term_alt = "|".join(re.escape(s) + r"(?:e?s)?" for s in sorted(all_stems, key=len, reverse=True))
+    text_clean = draft_text.lower()
+    # Ignore negated/exclusion phrases such as "peanut-free", "avoid peanuts", "allergic to peanuts"
+    text_clean = re.sub(rf"\b(?:{term_alt})(?:-\s*|\s+)free\b", " ", text_clean, flags=re.IGNORECASE)
+    text_clean = re.sub(
+        rf"{_ALLERGEN_NEGATION_PREFIX}(?:(?:{term_alt})(?:\s*(?:,|and|or)\s*)?)+",
+        " ",
+        text_clean,
+        flags=re.IGNORECASE,
+    )
+    text_norm = re.sub(r"[^a-z0-9\s-]", " ", text_clean)
+    text_norm = re.sub(r"\s+", " ", text_norm).strip()
+    if not text_norm:
+        return []
+
+    matched: list[str] = []
+    matched_stems: set[str] = set()
+    for allergen, allergen_stem, cand_stems in expanded:
+        for cand_stem in cand_stems:
+            filtered = text_norm
+            if cand_stem in ("milk", "dairy"):
+                filtered = _PLANT_MILK_RE.sub(" ", filtered)
+            if cand_stem in ("butter", "dairy", "milk"):
+                filtered = _NUT_OR_PLANT_BUTTER_RE.sub(" ", filtered)
+            if re.search(rf"\b{re.escape(cand_stem)}(?:e?s)?\b", filtered):
+                if allergen_stem not in matched_stems:
+                    matched_stems.add(allergen_stem)
+                    matched.append(allergen)
+                break
+    return matched
+
+
+def _check_allergen_guardrail(
+    user_id: str,
+    active_skills: Sequence[str],
+    turn_messages: Sequence[BaseMessage],
+    draft_text: str,
+) -> list[dict[str, Any]]:
+    """Verify nutrition allergen safety via structured tool outputs or draft-text fallback."""
+    norm_skills = {str(s).strip().lower() for s in (active_skills or []) if s}
+    if "nutrition" not in norm_skills:
+        return []
+
+    memories = list_memories(limit=500, user_id=user_id)
+    allergen_terms: list[str] = []
+    seen_stems: set[str] = set()
+    for mem in memories:
+        for term in _extract_allergens_from_memory(mem):
+            stem = _singularize_term(term)
+            if stem not in seen_stems:
+                seen_stems.add(stem)
+                allergen_terms.append(term)
+
+    if not allergen_terms:
+        return []
+
+    meal_outputs = _parse_meal_tool_outputs(turn_messages)
+    if meal_outputs:
+        safe_outputs = [out for out in meal_outputs if out.get("safe") is True]
+        unsafe_outputs = [out for out in meal_outputs if out.get("safe") is False]
+
+        if not unsafe_outputs:
+            return []
+
+        # If a later safe meal was validated, only flag if an unsafe meal's allergen still
+        # appears affirmatively in the draft response.
+        if safe_outputs:
+            last_safe_idx = max(
+                idx for idx, out in enumerate(meal_outputs) if out.get("safe") is True
+            )
+            later_unsafe = [
+                out
+                for idx, out in enumerate(meal_outputs)
+                if idx > last_safe_idx and out.get("safe") is False
+            ]
+            if not later_unsafe:
+                flagged_terms: list[str] = []
+                for out in unsafe_outputs:
+                    flagged_terms.extend(str(a) for a in (out.get("matched_allergens") or []) if a)
+                residual = _scan_draft_text_for_allergens(draft_text, flagged_terms)
+                if not residual:
+                    return []
+                return [
+                    {
+                        "type": "allergen_conflict",
+                        "task_ids": [],
+                        "severity": "error",
+                        "requires_user_input": False,
+                        "message": (
+                            f"Draft response still references flagged allergen(s): "
+                            f"{', '.join(residual)}."
+                        ),
+                    }
+                ]
+            unsafe_outputs = later_unsafe
+
+        flagged_meals: list[str] = []
+        matched_all: list[str] = []
+        for out in unsafe_outputs:
+            meal_name = str(out.get("meal") or "unnamed meal").strip()
+            if meal_name and meal_name not in flagged_meals:
+                flagged_meals.append(meal_name)
+            for alg in out.get("matched_allergens") or []:
+                alg_str = str(alg).strip()
+                if alg_str and alg_str not in matched_all:
+                    matched_all.append(alg_str)
+
+        return [
+            {
+                "type": "allergen_conflict",
+                "task_ids": [],
+                "severity": "error",
+                "requires_user_input": False,
+                "message": (
+                    f"Meal validation flagged allergen conflict ({', '.join(matched_all) or 'unknown'}) "
+                    f"for: {', '.join(flagged_meals)}."
+                ),
+            }
+        ]
+
+    # Fallback: scan draft response text only when no validate_meal_ingredients call occurred
+    matched_in_draft = _scan_draft_text_for_allergens(draft_text, allergen_terms)
+    if not matched_in_draft:
+        return []
+    return [
+        {
+            "type": "allergen_conflict",
+            "task_ids": [],
+            "severity": "error",
+            "requires_user_input": False,
+            "message": (
+                f"Draft response mentions potential user allergen(s) "
+                f"({', '.join(matched_in_draft)}) without calling validate_meal_ingredients."
+            ),
+        }
+    ]
+
+
+def evaluate_plan_verification(state: AgentState) -> dict[str, Any]:
+    """Run deterministic DB and guardrail checks and return structured validation output."""
+    user_id = _resolve_state_user_id(state)
+    tz, _ = resolve_timezone(user_id=user_id)
+    today_local = datetime.now(timezone.utc).astimezone(tz).date()
+
+    turn_messages = _get_current_turn_messages(state.get("messages") or [])
+    draft_text = _extract_draft_response_text(turn_messages)
+    affected_task_ids = _extract_affected_task_ids(turn_messages)
+    mutated_state = bool(state.get("mutated_state", False))
+
+    issues: list[dict[str, Any]] = []
+    with get_db_session() as session:
+        issues.extend(
+            _check_schedule_overlaps(
+                session=session,
+                today_local=today_local,
+                affected_task_ids=affected_task_ids,
+                mutated_state=mutated_state,
+                draft_text=draft_text,
+            )
+        )
+        issues.extend(_check_dependency_schedule_order(session))
+
+    issues.extend(
+        _check_allergen_guardrail(
+            user_id=user_id,
+            active_skills=state.get("active_skills") or [],
+            turn_messages=turn_messages,
+            draft_text=draft_text,
+        )
+    )
+
+    return {
+        "valid": len(issues) == 0,
+        "issues": issues,
+    }
+
+
+def verify_plan(state: AgentState) -> dict[str, Any]:
+    """Deterministic post-draft verification node (0 LLM calls) with bounded retry feedback."""
+    validation_output = evaluate_plan_verification(state)
+    issues = validation_output["issues"]
+    current_attempts = int(state.get("verify_attempts", 0) or 0)
+
+    if validation_output["valid"]:
+        return {"verification_result": validation_output}
+
+    if any(bool(issue.get("requires_user_input")) for issue in issues):
+        return {"verification_result": validation_output}
+
+    if current_attempts < 2:
+        next_attempt = current_attempts + 1
+        final_note = (
+            " This is your final correction attempt (2/2); if an issue cannot be resolved "
+            "with tools, explain the unresolved warning clearly to the user."
+            if next_attempt >= 2
+            else ""
+        )
+        feedback_msg = HumanMessage(
+            content=(
+                f"[VERIFICATION FAILED - Attempt {next_attempt}/2]\n"
+                f"Deterministic verification detected issue(s) in the persisted schedule or draft:\n"
+                f"{json.dumps(validation_output, indent=2)}\n\n"
+                "Fix ONLY the affected step(s), task(s), or meal suggestion (do not re-run "
+                "unrelated completed steps). If resolving a conflict requires moving an existing "
+                f"appointment or user preference, ask the user for confirmation.{final_note}"
+            ),
+            name="verify_plan",
+        )
+        return {
+            "verification_result": validation_output,
+            "verify_attempts": next_attempt,
+            "messages": [feedback_msg],
+        }
+
+    return {"verification_result": validation_output}
+
+
+def should_continue(
+    state: AgentState,
+) -> Literal["tool_executor", "verify_plan", "__end__"]:
+    """Route to tool_executor on tool calls, or verify_plan when planned/mutated and < 2 attempts."""
     last_msg = state["messages"][-1]
     if isinstance(last_msg, AIMessage) and getattr(last_msg, "tool_calls", None):
         return "tool_executor"
+    workflow_mode = state.get("workflow_mode", "direct")
+    mutated_state = bool(state.get("mutated_state", False))
+    verify_attempts = int(state.get("verify_attempts", 0) or 0)
+    if (workflow_mode == "planned" or mutated_state) and verify_attempts < 2:
+        return "verify_plan"
+    return "__end__"
+
+
+def route_after_verify(state: AgentState) -> Literal["agent_node", "__end__"]:
+    """Route back to agent_node on fixable failures, or END when valid/user-input/capped."""
+    result = state.get("verification_result") or {}
+    if result.get("valid", True):
+        return "__end__"
+    issues = result.get("issues") or []
+    if any(bool(issue.get("requires_user_input")) for issue in issues):
+        return "__end__"
+    messages = state.get("messages") or []
+    if messages:
+        last_msg = messages[-1]
+        if isinstance(last_msg, HumanMessage) and getattr(last_msg, "name", None) == "verify_plan":
+            return "agent_node"
     return "__end__"
 
 
@@ -446,6 +962,7 @@ def build_graph(checkpointer=None):
     workflow.add_node("prepare_context", prepare_context)
     workflow.add_node("agent_node", agent_node)
     workflow.add_node("tool_executor", tool_executor)
+    workflow.add_node("verify_plan", verify_plan)
 
     workflow.set_entry_point("prepare_context")
     workflow.add_edge("prepare_context", "agent_node")
@@ -454,10 +971,19 @@ def build_graph(checkpointer=None):
         should_continue,
         {
             "tool_executor": "tool_executor",
+            "verify_plan": "verify_plan",
             "__end__": END,
         },
     )
     workflow.add_edge("tool_executor", "agent_node")
+    workflow.add_conditional_edges(
+        "verify_plan",
+        route_after_verify,
+        {
+            "agent_node": "agent_node",
+            "__end__": END,
+        },
+    )
 
     return workflow.compile(checkpointer=checkpointer)
 
@@ -650,6 +1176,8 @@ async def get_thread_history(thread_id: str) -> list[dict[str, str]]:
     history: list[dict[str, str]] = []
     for msg in raw_messages:
         if isinstance(msg, ToolMessage):
+            continue
+        if getattr(msg, "name", None) == "verify_plan":
             continue
         if isinstance(msg, HumanMessage):
             text = extract_text_content(msg.content).strip()
