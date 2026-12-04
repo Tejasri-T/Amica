@@ -11,6 +11,40 @@ interface HealthCheckState {
   latencyMs: number | null;
 }
 
+interface LlmPoolModelStatus {
+  id: string;
+  provider: string;
+  model: string;
+  status: 'healthy' | 'cooling_down' | string;
+  cooldown_remaining_seconds: number;
+  healthy_keys: number;
+  total_keys: number;
+}
+
+interface LlmProviderKeyStatus {
+  label: string;
+  quota_group: string;
+  status: 'healthy' | 'cooling_down' | 'disabled_invalid' | string;
+  cooldown_remaining_seconds: number | null;
+  reason: string | null;
+}
+
+interface LlmStatusSnapshot {
+  roulette_enabled?: boolean;
+  strategy: 'priority' | 'round_robin';
+  counters: {
+    success_count: number;
+    failure_count: number;
+    fallback_count: number;
+  };
+  pools: {
+    chat: LlmPoolModelStatus[];
+    memory: LlmPoolModelStatus[];
+  };
+  providers: Record<string, LlmProviderKeyStatus[]>;
+  last_used: Record<string, { model_id?: string; key_label?: string; at?: string }>;
+}
+
 const healthState: HealthCheckState = {
   status: 'idle',
   message: 'Click Check Health to verify backend connectivity.',
@@ -20,11 +54,339 @@ const healthState: HealthCheckState = {
 let threadFeedback: string | null = null;
 let copyFeedback = false;
 
+let llmStatus: LlmStatusSnapshot | null = null;
+let llmLoading = false;
+let llmBusy = false;
+let llmFeedback: string | null = null;
+
+const PROVIDERS = ['google', 'openai', 'groq', 'anthropic', 'openai_compatible'] as const;
+
+function buildBadgeClass(status: string): string {
+  if (status === 'healthy') return 'settings-health-badge health-online';
+  if (status === 'disabled_invalid') return 'settings-health-badge health-error';
+  if (status === 'cooling_down') return 'settings-health-badge health-warn';
+  return 'settings-health-badge';
+}
+
+function renderLlmRouletteCard(): HTMLElement {
+  const card = el('div', { className: 'settings-card', id: 'settings-llm-card' });
+
+  const headerRow = el('div', { className: 'llm-card-header' });
+  const titleWrap = el('div');
+  titleWrap.append(
+    el('div', { className: 'settings-card-title', text: 'Model Roulette & API Keys' }),
+    el('div', {
+      className: 'settings-card-desc',
+      text: 'Inspect provider key health, reorder fallback models, switch routing strategy, or add runtime keys (in-memory only).',
+    })
+  );
+
+  const modeBadgeText = llmLoading
+    ? 'SYNCING...'
+    : llmStatus
+      ? llmStatus.roulette_enabled
+        ? 'ROULETTE ACTIVE'
+        : 'LEGACY MODE'
+      : 'NOT LOADED';
+  const modeBadgeClass =
+    llmStatus?.roulette_enabled
+      ? 'settings-health-badge health-online'
+      : 'settings-health-badge';
+  headerRow.append(titleWrap, el('span', { className: modeBadgeClass, text: modeBadgeText }));
+  card.appendChild(headerRow);
+
+  // Top Controls Bar
+  const toolbar = el('div', { className: 'llm-toolbar' });
+  const strategyLabel = el('label', {
+    className: 'llm-inline-label',
+    text: 'Strategy',
+    attrs: { for: 'llm-strategy-select' },
+  });
+  const strategySelect = el('select', {
+    className: 'llm-select',
+    id: 'llm-strategy-select',
+    attrs: { 'aria-label': 'Routing Strategy' },
+  });
+  for (const optVal of ['priority', 'round_robin'] as const) {
+    const opt = el('option', {
+      text: optVal === 'priority' ? 'priority (ordered)' : 'round_robin',
+      attrs: { value: optVal },
+    });
+    if (llmStatus?.strategy === optVal) opt.selected = true;
+    strategySelect.appendChild(opt);
+  }
+  strategySelect.disabled = llmBusy || !llmStatus || (llmStatus.pools.chat?.length ?? 0) === 0;
+
+  const refreshBtn = el('button', {
+    className: 'settings-btn',
+    text: llmLoading ? 'REFRESHING...' : 'REFRESH',
+    attrs: { type: 'button', 'data-action': 'llm-refresh' },
+  });
+  refreshBtn.disabled = llmLoading || llmBusy;
+
+  const resetBtn = el('button', {
+    className: 'settings-btn',
+    text: 'RESET COOLDOWNS',
+    attrs: { type: 'button', 'data-action': 'llm-reset-cooldowns' },
+  });
+  resetBtn.disabled = llmBusy;
+
+  const reloadBtn = el('button', {
+    className: 'settings-btn',
+    text: 'RELOAD CONFIG',
+    attrs: { type: 'button', 'data-action': 'llm-reload-config' },
+  });
+  reloadBtn.disabled = llmBusy;
+
+  toolbar.append(strategyLabel, strategySelect, refreshBtn, resetBtn, reloadBtn);
+  card.appendChild(toolbar);
+
+  if (llmStatus) {
+    // Counters & Last Used
+    const counters = el('div', { className: 'llm-metrics-row' });
+    counters.append(
+      el('span', {
+        className: 'llm-metric-pill',
+        text: `SUCCESS: ${llmStatus.counters.success_count}`,
+      }),
+      el('span', {
+        className: 'llm-metric-pill',
+        text: `FALLBACKS: ${llmStatus.counters.fallback_count}`,
+      }),
+      el('span', {
+        className: 'llm-metric-pill',
+        text: `FAILURES: ${llmStatus.counters.failure_count}`,
+      })
+    );
+    const lastChat = llmStatus.last_used?.chat;
+    if (lastChat?.model_id) {
+      counters.append(
+        el('span', {
+          className: 'llm-metric-pill',
+          text: `LAST CHAT: ${lastChat.model_id} (${lastChat.key_label || '-'})`,
+        })
+      );
+    }
+    card.appendChild(counters);
+
+    // Model Pools (Chat & Memory)
+    for (const poolName of ['chat', 'memory'] as const) {
+      const models = llmStatus.pools?.[poolName] || [];
+      const poolSection = el('div', { className: 'llm-section' });
+      poolSection.appendChild(
+        el('div', {
+          className: 'llm-section-title',
+          text: `${poolName.toUpperCase()} POOL (${models.length})`,
+        })
+      );
+
+      if (models.length === 0) {
+        poolSection.appendChild(
+          el('div', { className: 'settings-feedback', text: 'No models configured in this pool.' })
+        );
+      } else {
+        const list = el('div', { className: 'llm-list' });
+        models.forEach((m, index) => {
+          const row = el('div', { className: 'llm-row' });
+          const info = el('div', { className: 'llm-row-info' });
+          info.append(
+            el('span', { className: 'llm-row-primary', text: `${index + 1}. ${m.id}` }),
+            el('span', {
+              className: 'llm-row-sub',
+              text: `${m.provider}:${m.model} · ${m.healthy_keys}/${m.total_keys} keys healthy`,
+            })
+          );
+
+          const meta = el('div', { className: 'llm-row-actions' });
+          const statusLabel =
+            m.status === 'cooling_down'
+              ? `COOLING (${m.cooldown_remaining_seconds}s)`
+              : 'HEALTHY';
+          meta.appendChild(el('span', { className: buildBadgeClass(m.status), text: statusLabel }));
+
+          const upBtn = el('button', {
+            className: 'settings-btn llm-mini-btn',
+            text: '↑',
+            title: 'Move higher in priority',
+            attrs: {
+              type: 'button',
+              'data-action': 'llm-move-model',
+              'data-pool': poolName,
+              'data-index': String(index),
+              'data-dir': '-1',
+            },
+          });
+          upBtn.disabled = llmBusy || index === 0;
+
+          const downBtn = el('button', {
+            className: 'settings-btn llm-mini-btn',
+            text: '↓',
+            title: 'Move lower in priority',
+            attrs: {
+              type: 'button',
+              'data-action': 'llm-move-model',
+              'data-pool': poolName,
+              'data-index': String(index),
+              'data-dir': '1',
+            },
+          });
+          downBtn.disabled = llmBusy || index === models.length - 1;
+
+          meta.append(upBtn, downBtn);
+          row.append(info, meta);
+          list.appendChild(row);
+        });
+        poolSection.appendChild(list);
+      }
+      card.appendChild(poolSection);
+    }
+
+    // Provider Keys (Masked)
+    const keysSection = el('div', { className: 'llm-section' });
+    const providerEntries = Object.entries(llmStatus.providers || {});
+    const totalKeyCount = providerEntries.reduce((acc, [, arr]) => acc + arr.length, 0);
+    keysSection.appendChild(
+      el('div', {
+        className: 'llm-section-title',
+        text: `PROVIDER API KEYS (${totalKeyCount})`,
+      })
+    );
+
+    if (totalKeyCount === 0) {
+      keysSection.appendChild(
+        el('div', {
+          className: 'settings-feedback',
+          text: 'No provider API keys loaded. Add a key below or set environment variables.',
+        })
+      );
+    } else {
+      const keyList = el('div', { className: 'llm-list' });
+      for (const [provider, keys] of providerEntries) {
+        for (const k of keys) {
+          const row = el('div', { className: 'llm-row' });
+          const info = el('div', { className: 'llm-row-info' });
+          info.append(
+            el('span', { className: 'llm-row-primary', text: `${k.label} (${provider})` }),
+            el('span', {
+              className: 'llm-row-sub',
+              text: `group: ${k.quota_group}${k.reason ? ` · reason: ${k.reason}` : ''}`,
+            })
+          );
+
+          const actions = el('div', { className: 'llm-row-actions' });
+          const badgeText =
+            k.status === 'cooling_down'
+              ? `COOLING (${k.cooldown_remaining_seconds ?? 0}s)`
+              : k.status === 'disabled_invalid'
+                ? 'DISABLED (401)'
+                : 'HEALTHY';
+          actions.appendChild(el('span', { className: buildBadgeClass(k.status), text: badgeText }));
+
+          if (k.status !== 'healthy') {
+            const keyResetBtn = el('button', {
+              className: 'settings-btn llm-mini-btn',
+              text: 'ENABLE',
+              attrs: {
+                type: 'button',
+                'data-action': 'llm-reset-key',
+                'data-provider': provider,
+                'data-label': k.label,
+              },
+            });
+            keyResetBtn.disabled = llmBusy;
+            actions.appendChild(keyResetBtn);
+          }
+
+          const removeBtn = el('button', {
+            className: 'settings-btn settings-btn-danger llm-mini-btn',
+            text: 'REMOVE',
+            attrs: {
+              type: 'button',
+              'data-action': 'llm-remove-key',
+              'data-provider': provider,
+              'data-label': k.label,
+            },
+          });
+          removeBtn.disabled = llmBusy;
+          actions.appendChild(removeBtn);
+
+          row.append(info, actions);
+          keyList.appendChild(row);
+        }
+      }
+      keysSection.appendChild(keyList);
+    }
+    card.appendChild(keysSection);
+  }
+
+  // Add Key Form (in-memory only; secret never stored in JS state/storage)
+  const addSection = el('div', { className: 'llm-section' });
+  addSection.appendChild(el('div', { className: 'llm-section-title', text: 'ADD RUNTIME KEY' }));
+  const form = el('form', { className: 'llm-add-key-form', id: 'llm-add-key-form' });
+
+  const providerSelect = el('select', {
+    className: 'llm-select',
+    id: 'llm-key-provider',
+    attrs: { 'aria-label': 'Provider' },
+  });
+  for (const p of PROVIDERS) {
+    providerSelect.appendChild(el('option', { text: p, attrs: { value: p } }));
+  }
+
+  const secretInput = el('input', {
+    className: 'settings-thread-input llm-key-input',
+    id: 'llm-key-secret',
+    attrs: {
+      type: 'password',
+      autocomplete: 'off',
+      placeholder: 'API key secret (in-memory only)',
+      'aria-label': 'API key secret',
+    },
+  });
+
+  const labelInput = el('input', {
+    className: 'settings-thread-input llm-key-meta-input',
+    id: 'llm-key-label',
+    attrs: {
+      type: 'text',
+      placeholder: 'Label (optional)',
+      'aria-label': 'Key label',
+    },
+  });
+
+  const groupInput = el('input', {
+    className: 'settings-thread-input llm-key-meta-input',
+    id: 'llm-key-group',
+    attrs: {
+      type: 'text',
+      placeholder: 'Quota group (optional)',
+      'aria-label': 'Quota group',
+    },
+  });
+
+  const addBtn = el('button', {
+    className: 'settings-btn settings-btn-primary',
+    text: llmBusy ? 'SAVING...' : 'ADD KEY',
+    attrs: { type: 'submit' },
+  });
+  addBtn.disabled = llmBusy;
+
+  form.append(providerSelect, secretInput, labelInput, groupInput, addBtn);
+  addSection.appendChild(form);
+  card.appendChild(addSection);
+
+  if (llmFeedback) {
+    card.appendChild(el('div', { className: 'settings-feedback', text: llmFeedback }));
+  }
+
+  return card;
+}
+
 export function renderSettingsPanel(): void {
   if (!panelEl) return;
   clearChildren(panelEl);
 
-  panelEl.appendChild(createPanelHeader('System Settings', 'THREAD & DIAGNOSTICS'));
+  panelEl.appendChild(createPanelHeader('System Settings', 'THREAD, HEALTH & LLM ROULETTE'));
   const content = el('div', { className: 'panel-content' });
 
   const grid = el('div', { className: 'settings-grid' });
@@ -123,7 +485,7 @@ export function renderSettingsPanel(): void {
     el('div', { className: 'settings-feedback', text: healthState.message })
   );
 
-  grid.append(threadCard, healthCard);
+  grid.append(threadCard, healthCard, renderLlmRouletteCard());
   content.appendChild(grid);
   panelEl.appendChild(content);
 }
@@ -140,10 +502,19 @@ export async function runBackendHealthCheck(): Promise<void> {
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
-    const data = (await res.json()) as { status?: string; timestamp?: string };
+    const data = (await res.json()) as {
+      status?: string;
+      timestamp?: string;
+      llm_ready?: boolean;
+      healthy_chat_models?: number;
+    };
     healthState.status = 'online';
     healthState.latencyMs = elapsed;
-    healthState.message = `Status: ${data.status || 'healthy'} (${elapsed} ms)`;
+    const llmSummary =
+      typeof data.healthy_chat_models === 'number'
+        ? ` · LLM ${data.llm_ready ? 'ready' : 'unconfigured'} (${data.healthy_chat_models} healthy chat models)`
+        : '';
+    healthState.message = `Status: ${data.status || 'healthy'} (${elapsed} ms)${llmSummary}`;
   } catch (err) {
     const elapsed = Math.round(performance.now() - started);
     healthState.status = 'error';
@@ -152,6 +523,80 @@ export async function runBackendHealthCheck(): Promise<void> {
       err instanceof Error ? `Check failed: ${err.message}` : 'Backend unreachable.';
   }
   renderSettingsPanel();
+}
+
+export async function fetchLlmStatus(): Promise<void> {
+  llmLoading = true;
+  renderSettingsPanel();
+  try {
+    const res = await fetch(`${API_BASE}/llm/status`);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    llmStatus = (await res.json()) as LlmStatusSnapshot;
+  } catch (err) {
+    llmFeedback =
+      err instanceof Error ? `Failed to load LLM status: ${err.message}` : 'Failed to load LLM status.';
+  } finally {
+    llmLoading = false;
+    renderSettingsPanel();
+  }
+}
+
+async function mutateLlmEndpoint(
+  url: string,
+  method: 'POST' | 'PUT' | 'DELETE',
+  bodyObj: unknown,
+  successMessage: string
+): Promise<void> {
+  llmBusy = true;
+  llmFeedback = null;
+  renderSettingsPanel();
+  try {
+    const res = await fetch(url, {
+      method,
+      headers: bodyObj !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+      body: bodyObj !== undefined ? JSON.stringify(bodyObj) : undefined,
+    });
+    const payload = (await res.json().catch(() => ({}))) as {
+      detail?: string;
+      status?: LlmStatusSnapshot;
+    };
+    if (!res.ok) {
+      throw new Error(payload.detail || `HTTP ${res.status}`);
+    }
+    if (payload.status) {
+      llmStatus = payload.status;
+    }
+    llmFeedback = successMessage;
+  } catch (err) {
+    llmFeedback = err instanceof Error ? `Error: ${err.message}` : 'Operation failed.';
+  } finally {
+    llmBusy = false;
+    renderSettingsPanel();
+  }
+}
+
+async function moveModelInPool(
+  pool: 'chat' | 'memory',
+  index: number,
+  dir: number
+): Promise<void> {
+  if (!llmStatus) return;
+  const current = llmStatus.pools[pool] || [];
+  const targetIdx = index + dir;
+  if (targetIdx < 0 || targetIdx >= current.length) return;
+
+  const ids = current.map((m) => m.id);
+  const [moved] = ids.splice(index, 1);
+  ids.splice(targetIdx, 0, moved);
+
+  await mutateLlmEndpoint(
+    `${API_BASE}/llm/models/order`,
+    'PUT',
+    { pool, ordered_ids: ids },
+    `Reordered '${pool}' pool priority.`
+  );
 }
 
 async function copyThreadId(): Promise<void> {
@@ -209,7 +654,104 @@ export function initSettingsPanel(
       void copyThreadId();
     } else if (action === 'check-health') {
       void runBackendHealthCheck();
+    } else if (action === 'llm-refresh') {
+      void fetchLlmStatus();
+    } else if (action === 'llm-reset-cooldowns') {
+      void mutateLlmEndpoint(
+        `${API_BASE}/llm/cooldowns/reset`,
+        'POST',
+        { include_disabled: false },
+        'Cleared active cooldowns.'
+      );
+    } else if (action === 'llm-reload-config') {
+      void mutateLlmEndpoint(
+        `${API_BASE}/llm/reload`,
+        'POST',
+        undefined,
+        'Reloaded LLM router configuration.'
+      );
+    } else if (action === 'llm-move-model') {
+      const pool = btn.dataset.pool === 'memory' ? 'memory' : 'chat';
+      const idx = Number.parseInt(btn.dataset.index || '', 10);
+      const dir = Number.parseInt(btn.dataset.dir || '', 10);
+      if (Number.isFinite(idx) && Number.isFinite(dir)) {
+        void moveModelInPool(pool, idx, dir);
+      }
+    } else if (action === 'llm-reset-key') {
+      const provider = btn.dataset.provider || '';
+      const label = btn.dataset.label || '';
+      if (provider && label) {
+        void mutateLlmEndpoint(
+          `${API_BASE}/llm/cooldowns/reset`,
+          'POST',
+          { provider, key_label: label, include_disabled: true },
+          `Re-enabled key '${label}'.`
+        );
+      }
+    } else if (action === 'llm-remove-key') {
+      const provider = btn.dataset.provider || '';
+      const label = btn.dataset.label || '';
+      if (provider && label) {
+        void mutateLlmEndpoint(
+          `${API_BASE}/llm/keys/${encodeURIComponent(provider)}/${encodeURIComponent(label)}`,
+          'DELETE',
+          undefined,
+          `Removed key '${label}'.`
+        );
+      }
     }
+  });
+
+  panelEl.addEventListener('change', (event) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.id === 'llm-strategy-select' && llmStatus) {
+      const selectEl = target as HTMLSelectElement;
+      const newStrategy = selectEl.value === 'round_robin' ? 'round_robin' : 'priority';
+      const chatIds = (llmStatus.pools.chat || []).map((m) => m.id);
+      if (chatIds.length > 0) {
+        void mutateLlmEndpoint(
+          `${API_BASE}/llm/models/order`,
+          'PUT',
+          { pool: 'chat', ordered_ids: chatIds, strategy: newStrategy },
+          `Routing strategy set to '${newStrategy}'.`
+        );
+      }
+    }
+  });
+
+  panelEl.addEventListener('submit', (event) => {
+    const form = event.target as HTMLElement | null;
+    if (form?.id !== 'llm-add-key-form') return;
+    event.preventDefault();
+
+    const providerEl = panelEl?.querySelector<HTMLSelectElement>('#llm-key-provider');
+    const secretEl = panelEl?.querySelector<HTMLInputElement>('#llm-key-secret');
+    const labelEl = panelEl?.querySelector<HTMLInputElement>('#llm-key-label');
+    const groupEl = panelEl?.querySelector<HTMLInputElement>('#llm-key-group');
+
+    const provider = providerEl?.value || 'google';
+    const secret = (secretEl?.value || '').trim();
+    const keyId = (labelEl?.value || '').trim();
+    const quotaGroup = (groupEl?.value || '').trim();
+
+    if (secretEl) secretEl.value = '';
+    if (!secret) {
+      llmFeedback = 'Enter an API key secret before submitting.';
+      renderSettingsPanel();
+      return;
+    }
+
+    void mutateLlmEndpoint(
+      `${API_BASE}/llm/keys`,
+      'POST',
+      {
+        provider,
+        secret,
+        key_id: keyId || undefined,
+        quota_group: quotaGroup || undefined,
+      },
+      `Added runtime key for '${provider}'.`
+    );
   });
 
   renderSettingsPanel();

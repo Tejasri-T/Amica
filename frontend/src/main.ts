@@ -6,6 +6,7 @@ import { fetchChatHistory, initChatPanel } from './panels/chat';
 import { fetchMemories, initMemoryPanel } from './panels/memory';
 import { fetchSchedule, initSchedulePanel } from './panels/schedule';
 import {
+  fetchLlmStatus,
   initSettingsPanel,
   renderSettingsPanel,
   runBackendHealthCheck,
@@ -51,6 +52,7 @@ export function switchTab(tab: TabId): void {
   } else if (tab === 'settings') {
     renderSettingsPanel();
     void runBackendHealthCheck();
+    void fetchLlmStatus();
   }
 }
 

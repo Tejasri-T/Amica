@@ -45,6 +45,7 @@ from database import (
     parse_uuid,
     resolve_timezone,
 )
+from llm_router import get_routed_chat_llm, get_router_registry
 from memory_tools import current_user_id_var, get_scoped_user_id
 from skills import (
     _ALLERGEN_SYNONYMS,
@@ -116,10 +117,19 @@ _base_llm: Any = None
 
 
 def get_base_llm():
-    """Return the lazily-initialized unbound Gemini chat model instance."""
+    """Return the lazily-initialized unbound chat model (routed when enabled, else legacy Gemini)."""
     global _base_llm
+    registry = get_router_registry()
     if _base_llm is None:
-        _base_llm = ChatGoogleGenerativeAI(model=GEMINI_MODEL)
+        if registry.is_roulette_enabled():
+            _base_llm = get_routed_chat_llm(registry=registry)
+        else:
+            _base_llm = ChatGoogleGenerativeAI(model=GEMINI_MODEL)
+    elif not isinstance(_base_llm, type(None)) and registry.is_roulette_enabled():
+        from llm_router import RoutedChatModel
+
+        if not isinstance(_base_llm, RoutedChatModel):
+            _base_llm = get_routed_chat_llm(registry=registry)
     return _base_llm
 
 
@@ -302,15 +312,15 @@ def build_system_prompt(
 
 
 def extract_text_content(content: Any) -> str:
-    """Extract plain text from string or Gemini multipart list content."""
+    """Extract plain text from string or multipart list content across providers."""
     if isinstance(content, str):
         return content
     if isinstance(content, list):
         parts: list[str] = []
         for part in content:
             if isinstance(part, dict):
-                text = part.get("text", "")
-                if text:
+                text = part.get("text")
+                if isinstance(text, str) and text:
                     parts.append(text)
             elif isinstance(part, str) and part:
                 parts.append(part)
