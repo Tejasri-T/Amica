@@ -25,6 +25,7 @@ from database import (
     normalize_memory_key,
     upsert_memory,
 )
+from llm_router import get_routed_memory_llm, get_router_registry
 
 logger = logging.getLogger("amica.memory")
 
@@ -242,10 +243,19 @@ _memory_llm: Any = None
 
 
 def get_memory_llm():
-    """Return a lazily-initialized Gemini chat model for background memory extraction."""
+    """Return a lazily-initialized chat model for background memory extraction."""
     global _memory_llm
+    registry = get_router_registry()
     if _memory_llm is None:
-        _memory_llm = ChatGoogleGenerativeAI(model=GEMINI_MODEL, temperature=0)
+        if registry.is_roulette_enabled():
+            _memory_llm = get_routed_memory_llm(registry=registry)
+        else:
+            _memory_llm = ChatGoogleGenerativeAI(model=GEMINI_MODEL, temperature=0)
+    elif registry.is_roulette_enabled():
+        from llm_router import RoutedChatModel
+
+        if not isinstance(_memory_llm, RoutedChatModel):
+            _memory_llm = get_routed_memory_llm(registry=registry)
     return _memory_llm
 
 

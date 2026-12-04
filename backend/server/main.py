@@ -13,9 +13,9 @@ import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Literal, Optional
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, Body, Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -44,6 +44,7 @@ from database import (
     update_memory,
     validate_memory_category,
 )
+from llm_router import get_router_registry
 from memory_tools import (
     _is_short_confirmation,
     current_user_id_var,
@@ -490,6 +491,26 @@ class MemoryUpdateRequest(BaseModel):
     category: Optional[str] = None
 
 
+class AddLLMKeyRequest(BaseModel):
+    provider: str
+    secret: str
+    key_id: Optional[str] = None
+    quota_group: Optional[str] = None
+
+
+class ModelOrderUpdateRequest(BaseModel):
+    pool: Literal["chat", "memory"] = "chat"
+    ordered_ids: list[str]
+    strategy: Optional[Literal["priority", "round_robin"]] = None
+
+
+class CooldownResetRequest(BaseModel):
+    provider: Optional[str] = None
+    key_label: Optional[str] = None
+    model_id: Optional[str] = None
+    include_disabled: bool = False
+
+
 # ---------------------------------------------------------------------------
 # Health & Info Routes
 # ---------------------------------------------------------------------------
@@ -506,7 +527,115 @@ async def root():
 
 @app.get("/health")
 async def health():
-    return {"status": "healthy", "timestamp": _iso_now()}
+    llm_health = get_router_registry().get_health_summary()
+    return {
+        "status": "healthy",
+        "timestamp": _iso_now(),
+        **llm_health,
+    }
+
+
+@app.get("/llm/status")
+async def llm_status(user_id: str = Depends(get_current_user_id)):
+    """Return masked LLM router health, pool statuses, and counters."""
+    return get_router_registry().get_status_snapshot()
+
+
+@app.post("/llm/keys", status_code=201)
+async def add_llm_key(
+    body: AddLLMKeyRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Add an in-memory API key at runtime (never persisted to DB or exposed in response)."""
+    registry = get_router_registry()
+    try:
+        added = registry.add_key(
+            provider=body.provider,
+            secret=body.secret,
+            key_id=body.key_id,
+            quota_group=body.quota_group,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=registry.sanitize_log_message(str(exc)),
+        )
+    return {"key": added, "status": registry.get_status_snapshot()}
+
+
+@app.delete("/llm/keys/{provider}/{key_label}")
+async def delete_llm_key(
+    provider: str,
+    key_label: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Remove a runtime API key by opaque label and evict its cached provider clients."""
+    registry = get_router_registry()
+    removed = registry.remove_key(provider, key_label)
+    if not removed:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Key '{key_label}' not found for provider '{provider}'",
+        )
+    return {
+        "deleted": True,
+        "provider": provider,
+        "label": key_label,
+        "status": registry.get_status_snapshot(),
+    }
+
+
+@app.put("/llm/models/order")
+async def update_llm_model_order(
+    body: ModelOrderUpdateRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Reorder model candidates in a pool and optionally switch routing strategy."""
+    registry = get_router_registry()
+    try:
+        models = registry.reorder_models(
+            pool_name=body.pool,
+            ordered_ids=body.ordered_ids,
+            strategy=body.strategy,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {
+        "pool": body.pool,
+        "models": models,
+        "status": registry.get_status_snapshot(),
+    }
+
+
+@app.post("/llm/cooldowns/reset")
+async def reset_llm_cooldowns(
+    body: Optional[CooldownResetRequest] = Body(default=None),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Manually clear active key, quota-group, and model cooldowns."""
+    req = body or CooldownResetRequest()
+    registry = get_router_registry()
+    counts = registry.reset_cooldowns(
+        provider=req.provider,
+        key_label=req.key_label,
+        model_id=req.model_id,
+        include_disabled=req.include_disabled,
+    )
+    return {"reset": counts, "status": registry.get_status_snapshot()}
+
+
+@app.post("/llm/reload")
+async def reload_llm_router_config(user_id: str = Depends(get_current_user_id)):
+    """Reload router configuration from env/JSON while preserving matching health identities."""
+    registry = get_router_registry()
+    try:
+        registry.reload_config()
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=registry.sanitize_log_message(str(exc)),
+        )
+    return {"reloaded": True, "status": registry.get_status_snapshot()}
 
 
 @app.get("/briefing")
