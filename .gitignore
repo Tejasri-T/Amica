@@ -2,4 +2,6 @@ todo*
 breif.txt
 PROJECT_REPORT.*
 .agents/mcp_config.json
+__pycache__/
+*.py[cod]
 
