@@ -392,6 +392,12 @@ async def complete_task_endpoint(task_id: str):
         raise HTTPException(status_code=400, detail="Invalid task ID")
     if code == "not_found":
         raise HTTPException(status_code=404, detail="Task not found")
+    if code == "blocked":
+        blockers = ", ".join(b["title"] for b in (task or {}).get("blocking_tasks", []))
+        raise HTTPException(
+            status_code=409,
+            detail=f"Task is blocked by incomplete dependencies: {blockers}",
+        )
     return {"message": f"Task '{task['title']}' completed", "task": task}
 
 

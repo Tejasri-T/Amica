@@ -6,6 +6,7 @@ and shared task helpers used by both REST endpoints and AI tools.
 
 from __future__ import annotations
 
+import calendar
 import enum
 import os
 import re
@@ -13,13 +14,16 @@ import uuid
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 from sqlalchemy import (
+    CheckConstraint,
     Column,
     Date,
     DateTime,
     Enum as SAEnum,
+    ForeignKey,
     Integer,
     String,
     Text,
@@ -28,9 +32,12 @@ from sqlalchemy import (
     Uuid,
     and_,
     create_engine,
+    event,
+    inspect,
     or_,
     text,
 )
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 load_dotenv()
@@ -50,6 +57,7 @@ DATABASE_URL_RAW = os.getenv(
 )
 
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+DEFAULT_TIMEZONE = os.getenv("DEFAULT_TIMEZONE", "Asia/Kolkata")
 
 ALLOWED_ORIGINS = [
     origin.strip()
@@ -67,6 +75,16 @@ engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_size=10)
 SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
 
 Base = declarative_base()
+
+
+@event.listens_for(Engine, "connect")
+def _set_sqlite_pragma(dbapi_connection, _connection_record) -> None:
+    """Enable foreign-key cascades and SET NULL on SQLite connections."""
+    module_name = type(dbapi_connection).__module__
+    if module_name.startswith("sqlite3"):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
 
 
 def utcnow() -> datetime:
@@ -88,6 +106,8 @@ class TaskStatus(str, enum.Enum):
     in_progress = "in_progress"
     completed = "completed"
 
+
+ALLOWED_RECURRENCES = frozenset({"none", "daily", "weekly", "monthly"})
 
 ALLOWED_MEMORY_CATEGORIES = frozenset(
     {
@@ -129,6 +149,13 @@ class Task(Base):
         nullable=False,
         default=TaskStatus.pending,
     )
+    recurrence = Column(String(50), nullable=False, default="none", server_default="none")
+    spawned_from_task_id = Column(
+        Uuid(as_uuid=True),
+        ForeignKey("tasks.id", ondelete="SET NULL"),
+        nullable=True,
+        unique=True,
+    )
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
@@ -145,12 +172,39 @@ class Task(Base):
             ),
             "priority": self.priority.value if self.priority else None,
             "status": self.status.value if self.status else None,
+            "recurrence": self.recurrence or "none",
+            "spawned_from_task_id": (
+                str(self.spawned_from_task_id) if self.spawned_from_task_id else None
+            ),
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
 
     def __repr__(self) -> str:
         return f"<Task(id={self.id}, title='{self.title}', status='{self.status}')>"
+
+
+class TaskDependency(Base):
+    """Directed dependency edge: `task_id` depends on `depends_on_task_id`."""
+
+    __tablename__ = "task_dependencies"
+    __table_args__ = (
+        CheckConstraint("task_id != depends_on_task_id", name="ck_no_self_dependency"),
+    )
+
+    task_id = Column(
+        Uuid(as_uuid=True),
+        ForeignKey("tasks.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    depends_on_task_id = Column(
+        Uuid(as_uuid=True),
+        ForeignKey("tasks.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+
+    def __repr__(self) -> str:
+        return f"<TaskDependency(task_id={self.task_id}, depends_on={self.depends_on_task_id})>"
 
 
 class UserMemory(Base):
@@ -197,7 +251,51 @@ def init_db() -> None:
     """Create all tables if they don't exist and apply safe column upgrades."""
     Base.metadata.create_all(bind=engine)
     _migrate_duration_column_if_needed()
+    _migrate_task_phase_c_columns()
     print("[OK] Database tables created/verified.")
+
+
+def _migrate_task_phase_c_columns() -> None:
+    """Idempotently add Phase C recurrence and lineage columns to tasks."""
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS recurrence "
+                    "VARCHAR(50) NOT NULL DEFAULT 'none'"
+                )
+            )
+            conn.execute(
+                text(
+                    "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS spawned_from_task_id "
+                    "UUID UNIQUE REFERENCES tasks(id) ON DELETE SET NULL"
+                )
+            )
+        return
+
+    if engine.dialect.name == "sqlite":
+        existing_cols = {col["name"] for col in inspect(engine).get_columns("tasks")}
+        with engine.begin() as conn:
+            if "recurrence" not in existing_cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE tasks ADD COLUMN recurrence "
+                        "VARCHAR(50) NOT NULL DEFAULT 'none'"
+                    )
+                )
+            if "spawned_from_task_id" not in existing_cols:
+                conn.execute(
+                    text(
+                        "ALTER TABLE tasks ADD COLUMN spawned_from_task_id "
+                        "CHAR(32) REFERENCES tasks(id) ON DELETE SET NULL"
+                    )
+                )
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ix_tasks_spawned_from_task_id "
+                    "ON tasks (spawned_from_task_id)"
+                )
+            )
 
 
 def _migrate_duration_column_if_needed() -> None:
@@ -276,19 +374,260 @@ def parse_priority(value: Optional[str], default: TaskPriority = TaskPriority.me
         return default
 
 
+def validate_recurrence(value: Optional[str]) -> str:
+    """Validate and normalize task recurrence ('none', 'daily', 'weekly', 'monthly')."""
+    if value is None or not str(value).strip():
+        return "none"
+    normalized = str(value).strip().lower()
+    if normalized not in ALLOWED_RECURRENCES:
+        allowed = ", ".join(sorted(ALLOWED_RECURRENCES))
+        raise ValueError(f"Invalid recurrence '{value}'. Allowed: {allowed}")
+    return normalized
+
+
+def resolve_timezone(
+    tz_name: Optional[str] = None,
+    user_id: str = "default_user",
+) -> tuple[ZoneInfo, str]:
+    """Resolve a ZoneInfo from explicit tz_name, user_memories, or Asia/Kolkata fallback."""
+    if tz_name and tz_name.strip():
+        candidate = tz_name.strip()
+        try:
+            return ZoneInfo(candidate), candidate
+        except (ZoneInfoNotFoundError, KeyError):
+            pass
+
+    scoped_user_id = (user_id or "default_user").strip() or "default_user"
+    try:
+        with get_db_session() as session:
+            mem = (
+                session.query(UserMemory)
+                .filter(
+                    and_(
+                        UserMemory.user_id == scoped_user_id,
+                        UserMemory.key.in_(["timezone", "user_timezone", "time_zone"]),
+                    )
+                )
+                .order_by(UserMemory.updated_at.desc())
+                .first()
+            )
+            if mem and mem.content:
+                candidate = mem.content.strip()
+                try:
+                    return ZoneInfo(candidate), candidate
+                except (ZoneInfoNotFoundError, KeyError):
+                    pass
+    except Exception:
+        pass
+
+    fallback = DEFAULT_TIMEZONE or "Asia/Kolkata"
+    try:
+        return ZoneInfo(fallback), fallback
+    except (ZoneInfoNotFoundError, KeyError):
+        return ZoneInfo("Asia/Kolkata"), "Asia/Kolkata"
+
+
+def add_months(d: date, months: int = 1) -> date:
+    """Advance a calendar date by N months with month-end clamping (Jan 31 -> Feb 28/29)."""
+    total_months = (d.year * 12 + (d.month - 1)) + months
+    year = total_months // 12
+    month = (total_months % 12) + 1
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, min(d.day, last_day))
+
+
+def _advance_recurrence_date(d: date, recurrence: str) -> date:
+    """Advance a date by one recurrence interval."""
+    if recurrence == "daily":
+        return d + timedelta(days=1)
+    if recurrence == "weekly":
+        return d + timedelta(weeks=1)
+    if recurrence == "monthly":
+        return add_months(d, 1)
+    raise ValueError(f"Cannot advance non-recurring interval '{recurrence}'")
+
+
+def compute_next_due_schedule(
+    due_date_local: Optional[date],
+    due_time_local: Optional[time],
+    recurrence: str,
+    tz_name: Optional[str] = None,
+    user_id: str = "default_user",
+    now_utc: Optional[datetime] = None,
+) -> tuple[date, Optional[time]]:
+    """
+    Compute the next occurrence anchored to the original local schedule.
+    Advances by +1 day / +1 week / +1 month until strictly in the future vs now_local.
+    """
+    norm_rec = validate_recurrence(recurrence)
+    if norm_rec == "none":
+        raise ValueError("Cannot compute next occurrence for recurrence='none'")
+
+    tz, _ = resolve_timezone(tz_name=tz_name, user_id=user_id)
+    now_aware = now_utc or datetime.now(timezone.utc)
+    if now_aware.tzinfo is None:
+        now_aware = now_aware.replace(tzinfo=timezone.utc)
+    now_local = now_aware.astimezone(tz)
+
+    next_date = due_date_local if due_date_local is not None else now_local.date()
+
+    while True:
+        next_date = _advance_recurrence_date(next_date, norm_rec)
+        if due_time_local is not None:
+            candidate_local = datetime.combine(next_date, due_time_local, tzinfo=tz)
+            if candidate_local > now_local:
+                break
+        else:
+            if next_date > now_local.date():
+                break
+
+    return next_date, due_time_local
+
+
+# ---------------------------------------------------------------------------
+# Dependency Graph Helpers
+# ---------------------------------------------------------------------------
+def _parse_and_validate_dependency_ids(
+    session: Session,
+    depends_on_ids: list[str],
+    task_id: Optional[uuid.UUID] = None,
+) -> list[uuid.UUID]:
+    """Parse, deduplicate, and verify existence of parent dependency task IDs."""
+    parsed_ids: list[uuid.UUID] = []
+    seen: set[uuid.UUID] = set()
+    for raw_id in depends_on_ids:
+        uid = parse_uuid(raw_id)
+        if uid is None:
+            raise ValueError(f"Invalid dependency task ID: '{raw_id}'.")
+        if task_id is not None and uid == task_id:
+            raise ValueError(
+                f"Circular dependency detected: task '{task_id}' cannot depend on itself."
+            )
+        if uid not in seen:
+            seen.add(uid)
+            parsed_ids.append(uid)
+
+    if parsed_ids:
+        existing_rows = session.query(Task.id).filter(Task.id.in_(parsed_ids)).all()
+        existing_ids = {row[0] for row in existing_rows}
+        missing = [str(uid) for uid in parsed_ids if uid not in existing_ids]
+        if missing:
+            raise ValueError(f"Dependency task(s) not found: {', '.join(missing)}")
+
+    return parsed_ids
+
+
+def _detect_dependency_cycle(
+    session: Session,
+    target_task_id: uuid.UUID,
+    proposed_dep_ids: list[uuid.UUID],
+) -> Optional[list[uuid.UUID]]:
+    """
+    Run deterministic 3-color DFS on the task dependency graph with `target_task_id`'s
+    proposed parents applied. Returns the cycle path if a cycle exists, else None.
+    """
+    adj: dict[uuid.UUID, list[uuid.UUID]] = {}
+    for edge_task_id, edge_dep_id in session.query(
+        TaskDependency.task_id, TaskDependency.depends_on_task_id
+    ).all():
+        adj.setdefault(edge_task_id, []).append(edge_dep_id)
+
+    adj[target_task_id] = list(proposed_dep_ids)
+
+    all_nodes = set(adj.keys())
+    for deps in adj.values():
+        all_nodes.update(deps)
+
+    for node in adj:
+        adj[node] = sorted(adj[node], key=str)
+
+    WHITE, GRAY, BLACK = 0, 1, 2
+    color: dict[uuid.UUID, int] = {node: WHITE for node in all_nodes}
+    path: list[uuid.UUID] = []
+
+    def dfs(node: uuid.UUID) -> Optional[list[uuid.UUID]]:
+        color[node] = GRAY
+        path.append(node)
+        for neighbor in adj.get(node, []):
+            state = color.get(neighbor, WHITE)
+            if state == GRAY:
+                idx = path.index(neighbor)
+                return path[idx:] + [neighbor]
+            if state == WHITE:
+                cycle = dfs(neighbor)
+                if cycle is not None:
+                    return cycle
+        path.pop()
+        color[node] = BLACK
+        return None
+
+    ordered_nodes = [target_task_id] + sorted(
+        (n for n in all_nodes if n != target_task_id),
+        key=str,
+    )
+    for node in ordered_nodes:
+        if color.get(node, WHITE) == WHITE:
+            cycle = dfs(node)
+            if cycle is not None:
+                return cycle
+    return None
+
+
+def _replace_task_dependencies(
+    session: Session,
+    task_id: uuid.UUID,
+    dep_uuids: list[uuid.UUID],
+) -> None:
+    """Replace all dependency edges for `task_id` inside the active session."""
+    session.query(TaskDependency).filter(TaskDependency.task_id == task_id).delete(
+        synchronize_session=False
+    )
+    for dep_id in dep_uuids:
+        session.add(TaskDependency(task_id=task_id, depends_on_task_id=dep_id))
+
+
+def _get_task_dependencies_map(
+    session: Session,
+    task_ids: list[uuid.UUID],
+) -> dict[uuid.UUID, list[str]]:
+    """Fetch mapping of task_id -> sorted list of parent task ID strings."""
+    if not task_ids:
+        return {}
+    rows = (
+        session.query(TaskDependency.task_id, TaskDependency.depends_on_task_id)
+        .filter(TaskDependency.task_id.in_(task_ids))
+        .all()
+    )
+    dep_map: dict[uuid.UUID, list[str]] = {tid: [] for tid in task_ids}
+    for tid, dep_id in rows:
+        dep_map.setdefault(tid, []).append(str(dep_id))
+    for tid in dep_map:
+        dep_map[tid].sort()
+    return dep_map
+
+
+def _serialize_task_with_deps(session: Session, task: Task) -> dict:
+    """Serialize a Task including its `depends_on_ids` list."""
+    data = task.to_dict()
+    dep_map = _get_task_dependencies_map(session, [task.id])
+    data["depends_on_ids"] = dep_map.get(task.id, [])
+    return data
+
+
 # ---------------------------------------------------------------------------
 # Shared Task Helpers
 # ---------------------------------------------------------------------------
-def check_time_conflict(
+def find_time_conflicts(
     session: Session,
     check_date: date,
     check_time: time,
     duration_minutes: int,
     exclude_id: Optional[uuid.UUID] = None,
-) -> Optional[str]:
+) -> dict:
     """
     Check if a proposed time slot overlaps with any non-completed task on the same date.
-    Uses the caller's active SQLAlchemy session.
+    Returns a structured payload:
+      {"has_conflict": bool, "conflicts": [...], "severity": "warning"|"none"}.
     """
     proposed_start = datetime.combine(check_date, check_time)
     proposed_end = proposed_start + timedelta(minutes=duration_minutes)
@@ -304,24 +643,67 @@ def check_time_conflict(
         query = query.filter(Task.id != exclude_id)
 
     conflicts = []
-    for t in query.all():
+    for t in query.order_by(Task.due_time.asc()).all():
         task_start = datetime.combine(t.due_date, t.due_time)
         task_duration = int(t.duration_minutes) if t.duration_minutes else 60
         task_end = task_start + timedelta(minutes=task_duration)
 
         if proposed_start < task_end and task_start < proposed_end:
             conflicts.append(
-                f"  • '{t.title}' ({t.due_time.strftime('%H:%M')}"
-                f"–{task_end.strftime('%H:%M')}, {task_duration}min)"
+                {
+                    "task_id": str(t.id),
+                    "title": t.title,
+                    "due_date": t.due_date.isoformat(),
+                    "start_time": t.due_time.strftime("%H:%M"),
+                    "end_time": task_end.strftime("%H:%M"),
+                    "duration_minutes": task_duration,
+                }
             )
 
     if conflicts:
-        return (
-            f"Time slot {check_time.strftime('%H:%M')}"
-            f"–{proposed_end.strftime('%H:%M')} "
-            f"conflicts with:\n" + "\n".join(conflicts)
-        )
-    return None
+        return {
+            "has_conflict": True,
+            "conflicts": conflicts,
+            "severity": "warning",
+        }
+    return {
+        "has_conflict": False,
+        "conflicts": [],
+        "severity": "none",
+    }
+
+
+def check_time_conflict(
+    session: Session,
+    check_date: date,
+    check_time: time,
+    duration_minutes: int,
+    exclude_id: Optional[uuid.UUID] = None,
+) -> Optional[str]:
+    """
+    Check if a proposed time slot overlaps with any non-completed task on the same date.
+    Returns a human-readable conflict summary string, or None when clear.
+    """
+    info = find_time_conflicts(
+        session,
+        check_date,
+        check_time,
+        duration_minutes,
+        exclude_id=exclude_id,
+    )
+    if not info["has_conflict"]:
+        return None
+
+    proposed_end = datetime.combine(check_date, check_time) + timedelta(minutes=duration_minutes)
+    lines = [
+        f"  • '{c['title']}' ({c['start_time']}–{c['end_time']}, {c['duration_minutes']}min)"
+        for c in info["conflicts"]
+    ]
+    return (
+        f"Time slot {check_time.strftime('%H:%M')}"
+        f"–{proposed_end.strftime('%H:%M')} "
+        f"conflicts with:\n" + "\n".join(lines)
+    )
 
 
 def create_task_record(
@@ -331,20 +713,38 @@ def create_task_record(
     due_time: Optional[str] = None,
     duration_minutes: int = 60,
     priority: str = "medium",
-) -> tuple[Optional[dict], Optional[str]]:
-    """Create a task if no scheduling conflict exists. Returns (task_dict, conflict_msg)."""
+    recurrence: str = "none",
+    depends_on_ids: Optional[list[str]] = None,
+) -> tuple[dict, dict]:
+    """
+    Create a task with optional recurrence and dependencies.
+    Scheduling overlaps are non-blocking and returned as structured warnings.
+    Returns (task_dict, overlap_info).
+    """
     parsed_date = parse_due_date(due_date)
     parsed_time = parse_due_time(due_time)
     task_priority = parse_priority(priority)
+    norm_recurrence = validate_recurrence(recurrence)
     duration = max(1, int(duration_minutes))
 
     with get_db_session() as session:
+        new_id = uuid.uuid4()
+        dep_uuids: list[uuid.UUID] = []
+        if depends_on_ids:
+            dep_uuids = _parse_and_validate_dependency_ids(
+                session, depends_on_ids, task_id=new_id
+            )
+            cycle = _detect_dependency_cycle(session, new_id, dep_uuids)
+            if cycle is not None:
+                chain = " -> ".join(str(uid) for uid in cycle)
+                raise ValueError(f"Circular dependency detected: {chain}")
+
+        overlap_info: dict = {"has_conflict": False, "conflicts": [], "severity": "none"}
         if parsed_date and parsed_time:
-            conflict = check_time_conflict(session, parsed_date, parsed_time, duration)
-            if conflict:
-                return None, conflict
+            overlap_info = find_time_conflicts(session, parsed_date, parsed_time, duration)
 
         new_task = Task(
+            id=new_id,
             title=title,
             description=description,
             due_date=parsed_date,
@@ -352,10 +752,16 @@ def create_task_record(
             duration_minutes=duration,
             priority=task_priority,
             status=TaskStatus.pending,
+            recurrence=norm_recurrence,
         )
         session.add(new_task)
         session.flush()
-        return new_task.to_dict(), None
+
+        if dep_uuids:
+            _replace_task_dependencies(session, new_task.id, dep_uuids)
+            session.flush()
+
+        return _serialize_task_with_deps(session, new_task), overlap_info
 
 
 def list_task_records(
@@ -405,7 +811,14 @@ def list_task_records(
                 Task.due_time.asc().nullslast(),
             )
 
-        return [t.to_dict() for t in query.all()]
+        tasks = query.all()
+        dep_map = _get_task_dependencies_map(session, [t.id for t in tasks])
+        results: list[dict] = []
+        for t in tasks:
+            d = t.to_dict()
+            d["depends_on_ids"] = dep_map.get(t.id, [])
+            results.append(d)
+        return results
 
 
 def update_task_record(
@@ -417,10 +830,13 @@ def update_task_record(
     duration_minutes: Optional[int] = None,
     priority: Optional[str] = None,
     status: Optional[str] = None,
-) -> tuple[Optional[dict], Optional[str], str]:
+    recurrence: Optional[str] = None,
+    depends_on_ids: Optional[list[str]] = None,
+) -> tuple[Optional[dict], Optional[dict], str]:
     """
-    Update a task atomically. Checks scheduling conflicts BEFORE mutating fields.
-    Returns (task_dict, conflict_msg, code) where code is 'ok'|'invalid_id'|'not_found'|'conflict'.
+    Update a task atomically. Validates dependencies (with DFS cycle check)
+    and recurrence BEFORE mutating fields. Overlap checks are non-blocking warnings.
+    Returns (task_dict, overlap_info, code) where code is 'ok'|'invalid_id'|'not_found'.
     """
     parsed_id = parse_uuid(task_id)
     if parsed_id is None:
@@ -428,11 +844,22 @@ def update_task_record(
 
     parsed_date = parse_due_date(due_date) if due_date is not None else None
     parsed_time = parse_due_time(due_time) if due_time is not None else None
+    norm_recurrence = validate_recurrence(recurrence) if recurrence is not None else None
 
     with get_db_session() as session:
         task = session.query(Task).filter(Task.id == parsed_id).first()
         if not task:
             return None, None, "not_found"
+
+        dep_uuids: Optional[list[uuid.UUID]] = None
+        if depends_on_ids is not None:
+            dep_uuids = _parse_and_validate_dependency_ids(
+                session, depends_on_ids, task_id=parsed_id
+            )
+            cycle = _detect_dependency_cycle(session, parsed_id, dep_uuids)
+            if cycle is not None:
+                chain = " -> ".join(str(uid) for uid in cycle)
+                raise ValueError(f"Circular dependency detected: {chain}")
 
         candidate_date = parsed_date if due_date is not None else task.due_date
         candidate_time = parsed_time if due_time is not None else task.due_time
@@ -442,16 +869,15 @@ def update_task_record(
             else (int(task.duration_minutes) if task.duration_minutes else 60)
         )
 
+        overlap_info: dict = {"has_conflict": False, "conflicts": [], "severity": "none"}
         if candidate_date and candidate_time:
-            conflict = check_time_conflict(
+            overlap_info = find_time_conflicts(
                 session,
                 candidate_date,
                 candidate_time,
                 candidate_duration,
                 exclude_id=parsed_id,
             )
-            if conflict:
-                return None, conflict, "conflict"
 
         if title is not None:
             task.title = title
@@ -473,14 +899,32 @@ def update_task_record(
                 task.status = TaskStatus(status.lower())
             except ValueError:
                 pass
+        if norm_recurrence is not None:
+            task.recurrence = norm_recurrence
+
+        if dep_uuids is not None:
+            _replace_task_dependencies(session, parsed_id, dep_uuids)
 
         task.updated_at = utcnow()
         session.flush()
-        return task.to_dict(), None, "ok"
+        return _serialize_task_with_deps(session, task), overlap_info, "ok"
 
 
-def complete_task_record(task_id: str) -> tuple[Optional[dict], str]:
-    """Mark a task completed. Returns (task_dict, code) where code is 'ok'|'invalid_id'|'not_found'."""
+def complete_task_record(
+    task_id: str,
+    force: bool = False,
+    tz_name: Optional[str] = None,
+    user_id: str = "default_user",
+    now_utc: Optional[datetime] = None,
+) -> tuple[Optional[dict], str]:
+    """
+    Mark a task completed idempotently inside a single DB transaction.
+    - Short-circuits immediately if task.status == 'completed'.
+    - Rejects completion with code='blocked' if any dependency is incomplete unless force=True.
+    - If recurrence != 'none', spawns the next anchored occurrence with spawned_from_task_id=task.id.
+    Returns (payload_dict, code) where code is
+      'ok' | 'already_completed' | 'blocked' | 'invalid_id' | 'not_found'.
+    """
     parsed_id = parse_uuid(task_id)
     if parsed_id is None:
         return None, "invalid_id"
@@ -490,10 +934,167 @@ def complete_task_record(task_id: str) -> tuple[Optional[dict], str]:
         if not task:
             return None, "not_found"
 
+        # 1. Idempotent short-circuit if already completed
+        if task.status == TaskStatus.completed:
+            return _serialize_task_with_deps(session, task), "already_completed"
+
+        # 2. Enforce blocked-dependency invariant unless force=True
+        if not force:
+            incomplete_parents = (
+                session.query(Task)
+                .join(TaskDependency, TaskDependency.depends_on_task_id == Task.id)
+                .filter(
+                    and_(
+                        TaskDependency.task_id == parsed_id,
+                        Task.status != TaskStatus.completed,
+                    )
+                )
+                .order_by(Task.title.asc())
+                .all()
+            )
+            if incomplete_parents:
+                return {
+                    "task": _serialize_task_with_deps(session, task),
+                    "blocking_tasks": [
+                        {
+                            "id": str(p.id),
+                            "title": p.title,
+                            "status": p.status.value if p.status else "pending",
+                        }
+                        for p in incomplete_parents
+                    ],
+                }, "blocked"
+
+        # 3. Mark completed and spawn next anchored occurrence in the SAME transaction
         task.status = TaskStatus.completed
         task.updated_at = utcnow()
+
+        spawned_dict: Optional[dict] = None
+        norm_rec = validate_recurrence(task.recurrence)
+        if norm_rec != "none":
+            existing_spawned = (
+                session.query(Task).filter(Task.spawned_from_task_id == task.id).first()
+            )
+            if existing_spawned is None:
+                next_due_date, next_due_time = compute_next_due_schedule(
+                    due_date_local=task.due_date,
+                    due_time_local=task.due_time,
+                    recurrence=norm_rec,
+                    tz_name=tz_name,
+                    user_id=user_id,
+                    now_utc=now_utc,
+                )
+                next_task = Task(
+                    title=task.title,
+                    description=task.description,
+                    due_date=next_due_date,
+                    due_time=next_due_time,
+                    duration_minutes=task.duration_minutes,
+                    priority=task.priority,
+                    status=TaskStatus.pending,
+                    recurrence=norm_rec,
+                    spawned_from_task_id=task.id,
+                )
+                session.add(next_task)
+                session.flush()
+                spawned_dict = _serialize_task_with_deps(session, next_task)
+            else:
+                spawned_dict = _serialize_task_with_deps(session, existing_spawned)
+
         session.flush()
-        return task.to_dict(), "ok"
+        result = _serialize_task_with_deps(session, task)
+        if spawned_dict is not None:
+            result["spawned_task"] = spawned_dict
+        return result, "ok"
+
+
+def build_daily_snapshot(
+    user_id: str = "default_user",
+    tz_name: str = "Asia/Kolkata",
+    now_utc: Optional[datetime] = None,
+) -> str:
+    """
+    Build a compact daily summary of today's tasks, overdue items,
+    blocked dependencies, and total scheduled minutes in the user's local timezone.
+    """
+    tz, resolved_tz_name = resolve_timezone(tz_name=tz_name, user_id=user_id)
+    now_aware = now_utc or datetime.now(timezone.utc)
+    if now_aware.tzinfo is None:
+        now_aware = now_aware.replace(tzinfo=timezone.utc)
+    now_local = now_aware.astimezone(tz)
+    today_local = now_local.date()
+
+    with get_db_session() as session:
+        open_tasks = (
+            session.query(Task)
+            .filter(Task.status != TaskStatus.completed)
+            .order_by(Task.due_date.asc().nullslast(), Task.due_time.asc().nullslast())
+            .all()
+        )
+
+        # Map task_id -> list of incomplete parent titles
+        dep_rows = (
+            session.query(TaskDependency.task_id, Task.title, Task.status)
+            .join(Task, TaskDependency.depends_on_task_id == Task.id)
+            .filter(Task.status != TaskStatus.completed)
+            .order_by(Task.title.asc())
+            .all()
+        )
+        blocked_by: dict[uuid.UUID, list[str]] = {}
+        for child_id, parent_title, parent_status in dep_rows:
+            status_label = parent_status.value if parent_status else "pending"
+            blocked_by.setdefault(child_id, []).append(f"{parent_title} ({status_label})")
+
+        today_tasks = [t for t in open_tasks if t.due_date == today_local]
+        overdue_tasks = [
+            t for t in open_tasks if t.due_date is not None and t.due_date < today_local
+        ]
+        blocked_tasks = [t for t in open_tasks if t.id in blocked_by]
+
+        total_minutes = sum(
+            int(t.duration_minutes) if t.duration_minutes is not None else 0
+            for t in today_tasks
+        )
+
+        lines = [f"Daily Snapshot ({today_local.isoformat()}, {resolved_tz_name}):"]
+        lines.append(
+            f"- Today ({len(today_tasks)} task(s), {total_minutes} min scheduled):"
+        )
+        if today_tasks:
+            for t in today_tasks:
+                time_label = t.due_time.strftime("%H:%M") if t.due_time else "unscheduled"
+                dur_label = f"{t.duration_minutes}m" if t.duration_minutes is not None else "0m"
+                prio_label = t.priority.value if t.priority else "medium"
+                block_note = (
+                    f" [blocked by: {', '.join(blocked_by[t.id])}]"
+                    if t.id in blocked_by
+                    else ""
+                )
+                lines.append(
+                    f"  • {time_label} {t.title} ({dur_label}, {prio_label}){block_note}"
+                )
+        else:
+            lines.append("  • None")
+
+        lines.append(f"- Overdue ({len(overdue_tasks)}):")
+        if overdue_tasks:
+            for t in overdue_tasks:
+                time_label = f" {t.due_time.strftime('%H:%M')}" if t.due_time else ""
+                dur_label = f"{t.duration_minutes}m" if t.duration_minutes is not None else "0m"
+                lines.append(
+                    f"  • {t.due_date.isoformat()}{time_label} {t.title} ({dur_label})"
+                )
+        else:
+            lines.append("  • None")
+
+        lines.append(f"- Blocked Dependencies ({len(blocked_tasks)}):")
+        if blocked_tasks:
+            for t in blocked_tasks:
+                lines.append(f"  • {t.title} <- waiting on: {', '.join(blocked_by[t.id])}")
+        else:
+            lines.append("  • None")
+
+        return "\n".join(lines)
 
 
 def delete_task_record(task_id: str) -> tuple[Optional[str], str]:

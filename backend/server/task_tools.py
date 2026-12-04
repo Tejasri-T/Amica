@@ -6,11 +6,13 @@ LangChain tool wrappers delegating to shared task helpers in database.py.
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from typing import Optional
 
 from langchain_core.tools import tool
 
 from database import (
+    build_daily_snapshot,
     check_time_conflict,
     complete_task_record,
     create_task_record,
@@ -21,6 +23,7 @@ from database import (
     parse_due_time,
     update_task_record,
 )
+from memory_tools import get_scoped_user_id
 
 
 @tool
@@ -31,6 +34,8 @@ def add_task(
     due_time: Optional[str] = None,
     duration_minutes: int = 60,
     priority: str = "medium",
+    recurrence: str = "none",
+    depends_on_ids: Optional[list[str]] = None,
 ) -> str:
     """Add a new task to the user's task list.
 
@@ -41,23 +46,30 @@ def add_task(
         due_time: Due time in HH:MM format using 24-hour clock (e.g., '14:30').
         duration_minutes: Estimated duration in minutes (default 60).
         priority: Priority level — 'low', 'medium', or 'high'.
+        recurrence: Recurrence schedule — 'none', 'daily', 'weekly', or 'monthly'.
+        depends_on_ids: Optional list of parent task UUIDs this task depends on.
     """
     try:
-        task_dict, conflict = create_task_record(
+        task_dict, overlap_info = create_task_record(
             title=title,
             description=description,
             due_date=due_date,
             due_time=due_time,
             duration_minutes=duration_minutes,
             priority=priority,
+            recurrence=recurrence,
+            depends_on_ids=depends_on_ids,
         )
-        if conflict:
-            return (
-                f"⚠ SCHEDULING CONFLICT DETECTED!\n{conflict}\n"
-                f"The task '{title}' was NOT added. "
-                f"Please suggest a different time to the user."
-            )
-        return f"✓ Task added successfully!\n{json.dumps(task_dict, indent=2)}"
+        payload = {
+            "task": task_dict,
+            "overlap_warning": overlap_info,
+        }
+        prefix = (
+            "✓ Task added successfully! (⚠ Scheduling overlap warning)"
+            if overlap_info.get("has_conflict")
+            else "✓ Task added successfully!"
+        )
+        return f"{prefix}\n{json.dumps(payload, indent=2)}"
     except Exception as e:
         return f"✗ Error adding task: {str(e)}"
 
@@ -111,6 +123,10 @@ def get_tasks(
                 result += f"   Due: {t['due_date']} at {time_str}\n"
             if t.get("duration_minutes"):
                 result += f"   Duration: {t['duration_minutes']} minutes\n"
+            if t.get("recurrence") and t["recurrence"] != "none":
+                result += f"   Recurrence: {t['recurrence']}\n"
+            if t.get("depends_on_ids"):
+                result += f"   Depends on: {', '.join(t['depends_on_ids'])}\n"
             result += "\n"
 
         return result
@@ -128,6 +144,8 @@ def update_task(
     duration_minutes: Optional[int] = None,
     priority: Optional[str] = None,
     status: Optional[str] = None,
+    recurrence: Optional[str] = None,
+    depends_on_ids: Optional[list[str]] = None,
 ) -> str:
     """Update an existing task's fields.
 
@@ -140,9 +158,11 @@ def update_task(
         duration_minutes: New duration in minutes.
         priority: New priority — 'low', 'medium', or 'high'.
         status: New status — 'pending', 'in_progress', or 'completed'.
+        recurrence: New recurrence — 'none', 'daily', 'weekly', or 'monthly'.
+        depends_on_ids: Optional list of parent task UUIDs replacing existing dependencies.
     """
     try:
-        task_dict, conflict, code = update_task_record(
+        task_dict, overlap_info, code = update_task_record(
             task_id=task_id,
             title=title,
             description=description,
@@ -151,35 +171,67 @@ def update_task(
             duration_minutes=duration_minutes,
             priority=priority,
             status=status,
+            recurrence=recurrence,
+            depends_on_ids=depends_on_ids,
         )
         if code == "invalid_id":
             return f"✗ Invalid task ID '{task_id}'."
         if code == "not_found":
             return f"✗ Task with ID '{task_id}' not found."
-        if code == "conflict":
-            return (
-                f"⚠ SCHEDULING CONFLICT DETECTED!\n{conflict}\n"
-                f"The update was NOT applied. Suggest a different time."
-            )
-        return f"✓ Task updated successfully!\n{json.dumps(task_dict, indent=2)}"
+        payload = {
+            "task": task_dict,
+            "overlap_warning": overlap_info,
+        }
+        prefix = (
+            "✓ Task updated successfully! (⚠ Scheduling overlap warning)"
+            if overlap_info and overlap_info.get("has_conflict")
+            else "✓ Task updated successfully!"
+        )
+        return f"{prefix}\n{json.dumps(payload, indent=2)}"
     except Exception as e:
         return f"✗ Error updating task: {str(e)}"
 
 
 @tool
-def complete_task(task_id: str) -> str:
+def complete_task(task_id: str, force: bool = False) -> str:
     """Mark a task as completed.
 
     Args:
         task_id: The UUID of the task to mark as completed.
+        force: Set True only after user confirmation to override incomplete dependencies.
     """
     try:
-        task_dict, code = complete_task_record(task_id)
+        result, code = complete_task_record(
+            task_id=task_id,
+            force=force,
+            user_id=get_scoped_user_id(),
+        )
         if code == "invalid_id":
             return f"✗ Invalid task ID '{task_id}'."
         if code == "not_found":
             return f"✗ Task with ID '{task_id}' not found."
-        return f"✓ Task '{task_dict['title']}' marked as completed!"
+        if code == "blocked":
+            blockers = result.get("blocking_tasks", []) if result else []
+            blocker_list = ", ".join(
+                f"'{b['title']}' ({b['id']}, {b['status']})" for b in blockers
+            )
+            return (
+                f"✗ Task cannot be completed because prerequisite task(s) are incomplete: "
+                f"{blocker_list}. Complete the prerequisite(s) first or pass force=True after "
+                f"user confirmation."
+            )
+        if code == "already_completed":
+            return (
+                f"✓ Task '{result['title']}' is already completed.\n"
+                f"{json.dumps(result, indent=2)}"
+            )
+        if result and result.get("spawned_task"):
+            return (
+                f"✓ Task '{result['title']}' marked as completed! "
+                f"Next recurring occurrence scheduled.\n"
+                f"{json.dumps(result, indent=2)}"
+            )
+        return f"✓ Task '{result['title']}' marked as completed!\n{json.dumps(result, indent=2)}"
     except Exception as e:
         return f"✗ Error completing task: {str(e)}"
 
@@ -232,6 +284,15 @@ def check_conflicts(
         )
     except Exception as e:
         return f"✗ Error checking conflicts: {str(e)}"
+
+
+def get_daily_snapshot(
+    user_id: str = "default_user",
+    tz_name: str = "Asia/Kolkata",
+    now_utc: Optional[datetime] = None,
+) -> str:
+    """Return a compact summary of today's tasks, overdue items, blocked dependencies, and scheduled minutes."""
+    return build_daily_snapshot(user_id=user_id, tz_name=tz_name, now_utc=now_utc)
 
 
 task_tools = [add_task, get_tasks, update_task, complete_task, delete_task, check_conflicts]
