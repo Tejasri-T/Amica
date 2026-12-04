@@ -33,10 +33,17 @@ export function clearChildren(container: Element): void {
 
 /** Set a static SVG icon string into an element (only for trusted static ICONS). */
 export function setStaticSvg(container: Element, svgMarkup: string): void {
+  const normalized = /^\s*<svg\b(?![^>]*\bxmlns=)/i.test(svgMarkup)
+    ? svgMarkup.replace(/<svg\b/i, '<svg xmlns="http://www.w3.org/2000/svg"')
+    : svgMarkup;
   const parser = new DOMParser();
-  const doc = parser.parseFromString(svgMarkup, 'image/svg+xml');
+  const doc = parser.parseFromString(normalized, 'image/svg+xml');
   const svgEl = doc.documentElement;
-  if (svgEl && svgEl.nodeName.toLowerCase() === 'svg') {
+  if (
+    svgEl &&
+    svgEl.nodeName.toLowerCase() === 'svg' &&
+    svgEl.namespaceURI === 'http://www.w3.org/2000/svg'
+  ) {
     container.replaceChildren(document.importNode(svgEl, true));
   }
 }

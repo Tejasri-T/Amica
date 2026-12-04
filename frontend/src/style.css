@@ -876,11 +876,13 @@ body {
   align-items: center;
   justify-content: center;
   transition: all var(--transition-fast);
-  opacity: 0;
+  opacity: 0.45;
 }
 
 .task-card:hover .task-action-btn,
-.schedule-item:hover .task-action-btn {
+.task-card:focus-within .task-action-btn,
+.schedule-item:hover .task-action-btn,
+.schedule-item:focus-within .task-action-btn {
   opacity: 1;
 }
 
@@ -1239,7 +1241,8 @@ body {
   flex-shrink: 0;
 }
 
-.memory-card:hover .task-action-btn {
+.memory-card:hover .task-action-btn,
+.memory-card:focus-within .task-action-btn {
   opacity: 1;
 }
 
