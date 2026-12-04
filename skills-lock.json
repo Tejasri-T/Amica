@@ -7,6 +7,13 @@
       "source": "github/awesome-copilot",
       "sourceType": "github"
     },
+    "langgraph-workflow-development": {
+      "commit": "8a2adbb01eb9fbaedb1088387f27e0a2b0d99815",
+      "computedHash": "e514120ac2740c0b5eddfbe7c806711b1b83b66b2cf297c01829a08aabffd02b",
+      "skillPath": ".github/skills/langgraph-workflow-development/SKILL.md",
+      "source": "aiqualitylab/ai-natural-language-tests",
+      "sourceType": "github"
+    },
     "mcp-builder": {
       "commit": "6e83444ffacecd38b93d1be8381967de84a427f6",
       "computedHash": "5a699fa929d99d7e6b1ebe10f13bf960d9ad452b70bd0733efd5d1de9524e285",

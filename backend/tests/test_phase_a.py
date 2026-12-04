@@ -61,7 +61,7 @@ class PhaseATestBase(unittest.TestCase):
 
 
 class TestTaskToolsAndHelpers(PhaseATestBase):
-    def test_add_task_and_conflict_rejection(self) -> None:
+    def test_add_task_returns_structured_overlap_warning_without_blocking(self) -> None:
         res1 = task_tools.add_task.invoke(
             {
                 "title": "Deep Work",
@@ -72,8 +72,10 @@ class TestTaskToolsAndHelpers(PhaseATestBase):
             }
         )
         self.assertIn("Task added successfully", res1)
+        payload1 = json.loads(res1.split("\n", 1)[1])
+        self.assertFalse(payload1["overlap_warning"]["has_conflict"])
 
-        # Overlapping slot (14:30 - 15:30 overlaps 14:00 - 15:00)
+        # Overlapping slot (14:30 - 15:30 overlaps 14:00 - 15:00): non-blocking warning in C1
         res2 = task_tools.add_task.invoke(
             {
                 "title": "Doctor Appointment",
@@ -82,13 +84,16 @@ class TestTaskToolsAndHelpers(PhaseATestBase):
                 "duration_minutes": 60,
             }
         )
-        self.assertIn("SCHEDULING CONFLICT DETECTED", res2)
+        self.assertIn("Task added successfully", res2)
+        payload2 = json.loads(res2.split("\n", 1)[1])
+        self.assertTrue(payload2["overlap_warning"]["has_conflict"])
+        self.assertEqual(payload2["overlap_warning"]["severity"], "warning")
+        self.assertEqual(payload2["overlap_warning"]["conflicts"][0]["title"], "Deep Work")
 
         tasks = database.list_task_records()
-        self.assertEqual(len(tasks), 1)
-        self.assertEqual(tasks[0]["title"], "Deep Work")
+        self.assertEqual(len(tasks), 2)
 
-    def test_update_task_conflict_does_not_persist(self) -> None:
+    def test_update_task_overlap_warning_and_atomic_error_rollback(self) -> None:
         t1, _ = database.create_task_record(
             title="Morning Standup",
             due_date="2026-12-11",
@@ -103,19 +108,32 @@ class TestTaskToolsAndHelpers(PhaseATestBase):
         )
         assert t1 is not None and t2 is not None
 
-        # Try moving t2 into t1's slot + changing title — must NOT apply anything!
+        # Moving t2 into t1's slot returns non-blocking overlap warning
         res = task_tools.update_task.invoke(
             {
                 "task_id": t2["id"],
-                "title": "Should Not Persist",
+                "title": "Overlapping Sync",
                 "due_time": "09:30",
             }
         )
-        self.assertIn("SCHEDULING CONFLICT DETECTED", res)
+        self.assertIn("Task updated successfully", res)
+        payload = json.loads(res.split("\n", 1)[1])
+        self.assertTrue(payload["overlap_warning"]["has_conflict"])
+        self.assertEqual(payload["overlap_warning"]["severity"], "warning")
+
+        # Invalid update (e.g., invalid recurrence) must NOT mutate any fields
+        bad_res = task_tools.update_task.invoke(
+            {
+                "task_id": t2["id"],
+                "title": "Should Not Persist",
+                "recurrence": "hourly",
+            }
+        )
+        self.assertIn("Error updating task", bad_res)
 
         all_tasks = {t["id"]: t for t in database.list_task_records()}
-        self.assertEqual(all_tasks[t2["id"]]["title"], "Lunch Prep")
-        self.assertEqual(all_tasks[t2["id"]]["due_time"], "12:00:00")
+        self.assertEqual(all_tasks[t2["id"]]["title"], "Overlapping Sync")
+        self.assertEqual(all_tasks[t2["id"]]["due_time"], "09:30:00")
 
     def test_invalid_uuid_in_tools(self) -> None:
         self.assertIn("Invalid task ID", task_tools.complete_task.invoke({"task_id": "not-a-uuid"}))
