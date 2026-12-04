@@ -15,10 +15,10 @@ Automate shipping local changes to GitHub safely on a separate branch: sync `mai
 
 ## Tooling Priority for GitHub PR Operations
 
-Use the first available option in this order:
-1. **GitHub MCP tools** (when active in the current session, e.g., `create_pull_request`, `merge_pull_request`).
-2. **`gh` CLI** (when `gh` is installed and `gh auth status` succeeds).
-3. **Bundled helper script** at `.agents/skills/github-pr-workflow/scripts/github_pr.py` (uses Python stdlib + `GITHUB_TOKEN`/`GH_TOKEN` or Git Credential Manager—no `gh` CLI required).
+Prefer **non-interactive** tools so the workflow completes end-to-end without pausing on manual UI confirmation forms:
+1. **`gh` CLI** (when `gh` is installed and `gh auth status` succeeds).
+2. **Bundled helper script** at `.agents/skills/github-pr-workflow/scripts/github_pr.py` (uses Python stdlib + `GITHUB_TOKEN`/`GH_TOKEN` or Git Credential Manager—no `gh` CLI required).
+3. **GitHub MCP tools** (e.g., `pull_request_read` for inspection, or write tools only if non-interactive; if an MCP write tool returns an interactive confirmation form instead of executing directly, immediately fall back to `gh` or `github_pr.py` rather than stopping to ask the user to submit).
 
 Never print, echo, or commit tokens or credentials at any step.
 
@@ -87,16 +87,16 @@ git push -u origin <branch>
 
 Target `main` with a clear title and concise summary (what changed + verification performed).
 
-- **Via GitHub MCP** (if available): Call the MCP PR creation tool with `head: <branch>`, `base: "main"`, `title`, `body`.
-- **Via `gh` CLI**:
+- **Via `gh` CLI** (if installed and authenticated):
   ```powershell
   gh pr create --base main --head <branch> --title "<title>" --body "<body>"
   ```
-- **Via bundled script** (fallback when neither MCP nor `gh` is available):
+- **Via bundled script** (default non-interactive fallback when `gh` is unavailable):
   Write the body to a temp file or pass `--body` inline:
   ```powershell
   python .agents/skills/github-pr-workflow/scripts/github_pr.py create-pr --head <branch> --base main --title "<title>" --body "<body>"
   ```
+- **Via GitHub MCP** (only if non-interactive; fall back immediately to `github_pr.py` if an interactive form is returned): Call `create_pull_request` with `head: <branch>`, `base: "main"`, `title`, `body`.
 
 Record the PR number and URL from the output.
 
@@ -116,7 +116,6 @@ If checks are pending, wait briefly and re-check once or twice; if still pending
 
 **When ready to merge**, merge immediately using a **merge commit** (the repository default) and delete the remote branch:
 
-- **Via GitHub MCP**: Call merge tool with `merge_method: "merge"` (and delete remote branch if supported, or delete in step 6).
 - **Via `gh` CLI**:
   ```powershell
   gh pr merge <number> --merge --delete-branch
@@ -125,6 +124,7 @@ If checks are pending, wait briefly and re-check once or twice; if still pending
   ```powershell
   python .agents/skills/github-pr-workflow/scripts/github_pr.py merge-pr --pr <number> --method merge --delete-branch
   ```
+- **Via GitHub MCP** (only if non-interactive): Call `merge_pull_request` with `merge_method: "merge"` (and delete remote branch in step 6).
 
 ### 6. Switch to `main`, Pull Latest, and Delete Local Branch
 
