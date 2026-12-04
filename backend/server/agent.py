@@ -147,7 +147,11 @@ DYNAMIC SKILLS AND EXECUTION PLANNING:
 
 You have access to the following workflow tools:
 - activate_skill: Activate on-demand domain skills for the current turn when needed (`lifestyle`, `nutrition`, `planner`). You may call this mid-turn if additional domain guidance or tools become relevant.
-- set_execution_plan: Switch to planned mode with structured steps (`id`, `description`, `status`) for multi-step or cross-domain requests.
+- set_execution_plan: Switch to planned mode with structured steps (`id`, `description`, `status` where `status` is `'pending'` or `'completed'`) for multi-step or cross-domain requests.
+
+When `workflow_mode == "planned"`:
+1. Update step statuses (`pending` -> `completed`) via `set_execution_plan` as work progresses.
+2. If a tool fails, returns a conflict warning, or reveals a new domain need, activate additional skills mid-turn via `activate_skill` and replan via `set_execution_plan` while preserving already-`completed` step IDs (never re-run completed write operations).
 
 RULES FOR LONG-TERM MEMORY:
 1. Personalize responses naturally using the Known User Context above without awkwardly repeating everything back.
@@ -171,7 +175,7 @@ RULES FOR TASK MANAGEMENT:
 9. Respect the user's existing schedule when suggesting new tasks or alternative times.
 10. For general questions, conversation, advice, and planning that do not require task actions, respond directly without unnecessarily invoking task tools.
 
-Your overall goal is to act as a reliable personal life assistant who helps users organize their responsibilities, manage their time, and make everyday life easier while maintaining a friendly and supportive conversational experience.{skill_instructions_block}"""
+Your overall goal is to act as a reliable personal life assistant who helps users organize their responsibilities, manage their time, and make everyday life easier while maintaining a friendly and supportive conversational experience.{skill_instructions_block}{plan_steps_block}"""
 
 
 def build_context_summary(
@@ -218,13 +222,43 @@ def build_context_summary(
     )
 
 
+def _format_plan_steps_block(
+    workflow_mode: Literal["direct", "planned"] = "direct",
+    plan_steps: Optional[Sequence[dict[str, Any]]] = None,
+) -> str:
+    """Format active execution plan steps for injection when workflow_mode == 'planned'."""
+    if workflow_mode != "planned" or not plan_steps:
+        return ""
+
+    lines: list[str] = ["CURRENT EXECUTION PLAN (workflow_mode=planned):"]
+    for step in plan_steps:
+        if not isinstance(step, dict):
+            continue
+        step_id = str(step.get("id") or "").strip()
+        status = str(step.get("status") or "pending").strip()
+        description = str(step.get("description") or "").strip()
+        if step_id or description:
+            lines.append(f"- [{status}] {step_id}: {description}")
+
+    if len(lines) == 1:
+        return ""
+
+    lines.append(
+        "Update step statuses (pending -> completed) via set_execution_plan as work progresses, "
+        "and preserve already-completed step IDs without re-running completed write operations."
+    )
+    return "\n\n" + "\n".join(lines)
+
+
 def build_system_prompt(
     now: Optional[datetime] = None,
     memory_summary: str = "",
     context_summary: Optional[str] = None,
     active_skills: Optional[Sequence[str]] = None,
+    workflow_mode: Literal["direct", "planned"] = "direct",
+    plan_steps: Optional[Sequence[dict[str, Any]]] = None,
 ) -> str:
-    """Render the system prompt from base prompt, context summary, and active skill instructions."""
+    """Render the system prompt from base prompt, context summary, active skills, and execution plan."""
     if context_summary is not None and context_summary.strip():
         context_block = context_summary.strip()
     else:
@@ -241,10 +275,15 @@ def build_system_prompt(
         if skill_instructions
         else ""
     )
+    plan_steps_block = _format_plan_steps_block(
+        workflow_mode=workflow_mode,
+        plan_steps=plan_steps,
+    )
 
     return AMICA_SYSTEM_PROMPT_TEMPLATE.format(
         context_block=context_block,
         skill_instructions_block=skill_instructions_block,
+        plan_steps_block=plan_steps_block,
     )
 
 
@@ -299,6 +338,10 @@ async def agent_node(state: AgentState) -> dict[str, Any]:
     """Invoke the assistant LLM with dynamic prompt assembly and skill-scoped tool binding."""
     user_id = _resolve_state_user_id(state)
     active_skills = list(state.get("active_skills") or [])
+    workflow_mode: Literal["direct", "planned"] = (
+        "planned" if state.get("workflow_mode") == "planned" else "direct"
+    )
+    plan_steps = list(state.get("plan_steps") or [])
     context_summary = state.get("context_summary")
     if not context_summary or not str(context_summary).strip():
         context_summary = build_context_summary(user_id=user_id)
@@ -306,6 +349,8 @@ async def agent_node(state: AgentState) -> dict[str, Any]:
     system_prompt = build_system_prompt(
         context_summary=context_summary,
         active_skills=active_skills,
+        workflow_mode=workflow_mode,
+        plan_steps=plan_steps,
     )
     bound_tools = get_bound_tools(active_skills)
     llm = get_task_llm(tools=bound_tools)
