@@ -1194,6 +1194,14 @@ async def get_thread_history(thread_id: str) -> list[dict[str, str]]:
     return history
 
 
+async def clear_thread_history(thread_id: str) -> None:
+    """Delete checkpointed conversation state for the given thread_id."""
+    if graph is None:
+        await initialize_graph()
+    if _checkpointer is not None and hasattr(_checkpointer, "adelete_thread"):
+        await _checkpointer.adelete_thread(thread_id)
+
+
 if __name__ == "__main__":
     async def _demo():
         await initialize_graph()

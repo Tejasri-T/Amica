@@ -1,0 +1,561 @@
+import { clearChildren, el, setStaticSvg } from '../dom';
+import { ICONS } from '../icons';
+import {
+  API_BASE,
+  THREAD_STORAGE_KEY,
+  generateRequestId,
+  generateThreadId,
+  getTimeString,
+  state,
+  writeStorage,
+  type ChatMessage,
+} from '../state';
+import { fetchBriefing, initBriefingSlot, isBriefingVisible } from './briefing';
+
+let panelEl: HTMLElement | null = null;
+let messagesContainer: HTMLElement | null = null;
+let briefingSlot: HTMLElement | null = null;
+let errorSlot: HTMLElement | null = null;
+let msgCountEl: HTMLElement | null = null;
+let chatInputEl: HTMLInputElement | null = null;
+let sendBtnEl: HTMLButtonElement | null = null;
+let newChatBtnEl: HTMLButtonElement | null = null;
+let refreshBriefingBtnEl: HTMLButtonElement | null = null;
+
+function scrollToBottom(): void {
+  if (messagesContainer) {
+    messagesContainer.scrollTop = messagesContainer.scrollHeight;
+  }
+}
+
+function updateHeaderControls(): void {
+  if (msgCountEl) {
+    msgCountEl.textContent = `${state.messages.length} MESSAGES`;
+  }
+  const disabled = state.isStreaming || state.historyLoading;
+  if (chatInputEl) {
+    chatInputEl.disabled = disabled;
+    chatInputEl.placeholder = state.historyLoading
+      ? 'Restoring conversation history...'
+      : 'Enter your message...';
+  }
+  if (sendBtnEl) sendBtnEl.disabled = disabled;
+  if (newChatBtnEl) newChatBtnEl.disabled = disabled;
+  if (refreshBriefingBtnEl) {
+    refreshBriefingBtnEl.style.display = isBriefingVisible() ? 'none' : 'inline-flex';
+  }
+}
+
+function createMessageElement(msg: ChatMessage): HTMLElement {
+  const wrap = el('div', { className: `chat-message ${msg.role}` });
+  const sender = el('div', {
+    className: 'message-sender',
+    text: msg.role === 'user' ? 'YOU' : 'AMICA',
+  });
+  const bubble = el('div', { className: 'message-bubble', text: msg.content });
+  const timeEl = el('div', { className: 'message-time', text: msg.timestamp });
+  wrap.append(sender, bubble, timeEl);
+  return wrap;
+}
+
+function createWelcomeView(): HTMLElement {
+  const wrap = el('div', { className: 'welcome-screen' });
+  const iconWrap = el('div', { className: 'welcome-icon' });
+  setStaticSvg(iconWrap, ICONS.welcomeIcon);
+
+  const title = el('div', { className: 'welcome-title', text: 'Welcome to Amica' });
+  const subtitle = el('div', {
+    className: 'welcome-subtitle',
+    text: 'Your AI-powered personal life assistant. I can help you manage tasks, organize schedules, set reminders, and more. Start a conversation below.',
+  });
+
+  const chips = el('div', { className: 'welcome-chips' });
+  const presets = [
+    { label: 'What can you do?', prompt: 'Hello, what can you do?' },
+    { label: 'Plan my day', prompt: 'Help me plan my day' },
+    { label: 'Add a task', prompt: 'I have a task to complete' },
+    { label: 'Set reminder', prompt: 'Set a reminder for tomorrow' },
+  ];
+  for (const preset of presets) {
+    chips.appendChild(
+      el('button', {
+        className: 'welcome-chip',
+        text: preset.label,
+        attrs: { type: 'button', 'data-prompt': preset.prompt },
+      })
+    );
+  }
+
+  wrap.append(iconWrap, title, subtitle, chips);
+  return wrap;
+}
+
+function createHydratingView(): HTMLElement {
+  const wrap = el('div', { className: 'panel-loading' });
+  const indicator = el('div', { className: 'typing-indicator' });
+  indicator.append(
+    el('div', { className: 'typing-dot' }),
+    el('div', { className: 'typing-dot' }),
+    el('div', { className: 'typing-dot' })
+  );
+  wrap.append(indicator, el('span', { text: 'Restoring conversation history...' }));
+  return wrap;
+}
+
+export function renderStreamErrorBanner(): void {
+  if (!errorSlot) return;
+  clearChildren(errorSlot);
+
+  if (!state.streamError) {
+    errorSlot.style.display = 'none';
+    return;
+  }
+
+  const banner = el('div', { className: 'stream-error-banner' });
+  const msgEl = el('span', { className: 'stream-error-text', text: state.streamError.message });
+  const btnGroup = el('div', { className: 'stream-error-actions' });
+  const retryBtn = el('button', {
+    className: 'stream-retry-btn',
+    text: 'RETRY',
+    attrs: { type: 'button', 'data-action': 'retry-stream' },
+  });
+  if (state.isStreaming) {
+    retryBtn.setAttribute('disabled', 'true');
+  }
+  const dismissBtn = el('button', {
+    className: 'stream-dismiss-btn',
+    text: 'DISMISS',
+    attrs: { type: 'button', 'data-action': 'dismiss-stream-error' },
+  });
+
+  btnGroup.append(retryBtn, dismissBtn);
+  banner.append(msgEl, btnGroup);
+  errorSlot.appendChild(banner);
+  errorSlot.style.display = 'block';
+}
+
+export function renderChatMessages(): void {
+  if (!messagesContainer) return;
+  clearChildren(messagesContainer);
+
+  if (state.historyLoading) {
+    messagesContainer.appendChild(createHydratingView());
+  } else if (state.messages.length === 0) {
+    messagesContainer.appendChild(createWelcomeView());
+  } else {
+    for (const msg of state.messages) {
+      messagesContainer.appendChild(createMessageElement(msg));
+    }
+  }
+
+  updateHeaderControls();
+  renderStreamErrorBanner();
+  scrollToBottom();
+}
+
+function buildStreamingAssistantElements(): {
+  root: HTMLElement;
+  bubble: HTMLElement;
+  textNode: Text;
+  cursor: HTMLElement;
+  timeEl: HTMLElement;
+} {
+  const root = el('div', { className: 'chat-message assistant' });
+  const sender = el('div', { className: 'message-sender', text: 'AMICA' });
+  const bubble = el('div', { className: 'message-bubble streaming', id: 'streaming-bubble' });
+  const textNode = document.createTextNode('');
+  const cursor = el('span', { className: 'streaming-cursor' });
+  const timeEl = el('div', { className: 'message-time', text: getTimeString() });
+
+  bubble.append(textNode, cursor);
+  root.append(sender, bubble, timeEl);
+  return { root, bubble, textNode, cursor, timeEl };
+}
+
+async function* streamMessage(message: string, requestId: string): AsyncGenerator<string, void> {
+  const res = await fetch(`${API_BASE}/chat/stream`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      message,
+      thread_id: state.threadId,
+      request_id: requestId,
+    }),
+  });
+
+  if (res.status === 409) {
+    throw new Error('Request is already in progress on the server. Click Retry in a moment.');
+  }
+  if (!res.ok) {
+    throw new Error(`Server error (${res.status})`);
+  }
+
+  const reader = res.body?.getReader();
+  if (!reader) throw new Error('No response body received from stream');
+
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() ?? '';
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || !line.startsWith('data: ')) continue;
+
+      try {
+        const data = JSON.parse(line.slice(6)) as {
+          token?: string;
+          done?: boolean;
+          error?: string;
+        };
+        if (data.token) {
+          yield data.token;
+        } else if (data.done) {
+          return;
+        } else if (data.error) {
+          throw new Error(data.error);
+        }
+      } catch (parseErr) {
+        if (!(parseErr instanceof SyntaxError)) {
+          throw parseErr;
+        }
+        console.warn('Skipping malformed SSE data:', line);
+      }
+    }
+  }
+}
+
+async function executeStreamAttempt(
+  prompt: string,
+  requestId: string,
+  existingAssistantIndex: number | null
+): Promise<void> {
+  if (!messagesContainer) return;
+
+  state.isStreaming = true;
+  state.streamError = null;
+  renderStreamErrorBanner();
+  updateHeaderControls();
+
+  // Remove welcome screen if it is currently displayed
+  const welcome = messagesContainer.querySelector('.welcome-screen');
+  if (welcome) welcome.remove();
+
+  let assistantMsg: ChatMessage;
+  let assistantIndex: number;
+  let bubble: HTMLElement;
+  let textNode: Text;
+  let cursor: HTMLElement;
+  let timeEl: HTMLElement;
+
+  if (
+    existingAssistantIndex !== null &&
+    existingAssistantIndex >= 0 &&
+    existingAssistantIndex < state.messages.length &&
+    state.messages[existingAssistantIndex]?.role === 'assistant'
+  ) {
+    assistantIndex = existingAssistantIndex;
+    assistantMsg = state.messages[assistantIndex];
+    assistantMsg.content = '';
+    const existingDom = messagesContainer.children[assistantIndex] as HTMLElement | undefined;
+    const built = buildStreamingAssistantElements();
+    if (existingDom) {
+      messagesContainer.replaceChild(built.root, existingDom);
+    } else {
+      messagesContainer.appendChild(built.root);
+    }
+    ({ bubble, textNode, cursor, timeEl } = built);
+  } else {
+    assistantMsg = {
+      role: 'assistant',
+      content: '',
+      timestamp: getTimeString(),
+    };
+    state.messages.push(assistantMsg);
+    assistantIndex = state.messages.length - 1;
+    const built = buildStreamingAssistantElements();
+    messagesContainer.appendChild(built.root);
+    ({ bubble, textNode, cursor, timeEl } = built);
+  }
+
+  updateHeaderControls();
+  scrollToBottom();
+
+  let receivedTokens = false;
+
+  try {
+    for await (const token of streamMessage(prompt, requestId)) {
+      receivedTokens = true;
+      assistantMsg.content += token;
+      textNode.appendData(token);
+      scrollToBottom();
+    }
+
+    assistantMsg.timestamp = getTimeString();
+    timeEl.textContent = assistantMsg.timestamp;
+    bubble.classList.remove('streaming');
+    bubble.removeAttribute('id');
+    cursor.remove();
+
+    // Refresh proactive briefing in the background in case tasks changed
+    void fetchBriefing(false);
+  } catch (err) {
+    console.error('Streaming error:', err);
+    bubble.classList.remove('streaming');
+    bubble.removeAttribute('id');
+    cursor.remove();
+
+    let keptIndex: number | null = assistantIndex;
+    if (!receivedTokens && !assistantMsg.content) {
+      // Remove empty assistant placeholder so retry stays tidy
+      const domNode = messagesContainer.children[assistantIndex];
+      if (domNode) domNode.remove();
+      state.messages.splice(assistantIndex, 1);
+      keptIndex = null;
+    }
+
+    const detail =
+      err instanceof Error && err.message
+        ? err.message
+        : 'Connection interrupted during response.';
+    state.streamError = {
+      message: receivedTokens
+        ? `Stream interrupted (${detail}). Partial response preserved — click Retry to continue.`
+        : `Unable to complete request (${detail}). Click Retry to try again safely.`,
+      prompt,
+      requestId,
+      assistantMsgIndex: keptIndex,
+    };
+  } finally {
+    state.isStreaming = false;
+    updateHeaderControls();
+    renderStreamErrorBanner();
+    scrollToBottom();
+    if (state.activeTab === 'chat' && !state.historyLoading) {
+      chatInputEl?.focus();
+    }
+  }
+}
+
+export async function sendChatMessage(overrideText?: string): Promise<void> {
+  const raw = overrideText ?? chatInputEl?.value ?? '';
+  const text = raw.trim();
+  if (!text || state.isStreaming || state.historyLoading) return;
+
+  if (!overrideText && chatInputEl) {
+    chatInputEl.value = '';
+  }
+
+  // Remove welcome view before appending user bubble
+  const welcome = messagesContainer?.querySelector('.welcome-screen');
+  if (welcome) welcome.remove();
+
+  const userMsg: ChatMessage = {
+    role: 'user',
+    content: text,
+    timestamp: getTimeString(),
+  };
+  state.messages.push(userMsg);
+  if (messagesContainer) {
+    messagesContainer.appendChild(createMessageElement(userMsg));
+  }
+  updateHeaderControls();
+  scrollToBottom();
+
+  const requestId = generateRequestId();
+  await executeStreamAttempt(text, requestId, null);
+}
+
+async function retryFailedStream(): Promise<void> {
+  if (!state.streamError || state.isStreaming) return;
+  const { prompt, requestId, assistantMsgIndex } = state.streamError;
+  await executeStreamAttempt(prompt, requestId, assistantMsgIndex);
+}
+
+export async function fetchChatHistory(): Promise<void> {
+  state.historyLoading = true;
+  renderChatMessages();
+
+  try {
+    const res = await fetch(`${API_BASE}/chat/history/${encodeURIComponent(state.threadId)}`);
+    if (!res.ok) throw new Error(`Server error: ${res.status}`);
+    const data = (await res.json()) as { messages?: Array<{ role?: string; content?: string }> };
+    const raw = Array.isArray(data.messages) ? data.messages : [];
+    state.messages = raw
+      .filter(
+        (m): m is { role: 'user' | 'assistant'; content: string } =>
+          (m.role === 'user' || m.role === 'assistant') &&
+          typeof m.content === 'string' &&
+          m.content.trim().length > 0
+      )
+      .map((m) => ({
+        role: m.role,
+        content: m.content,
+        timestamp: 'HISTORY',
+      }));
+  } catch (err) {
+    console.warn('Could not load chat history:', err);
+    state.messages = [];
+  } finally {
+    state.historyLoading = false;
+    renderChatMessages();
+  }
+}
+
+export function startNewConversation(onSwitchToChat?: () => void): void {
+  if (state.isStreaming) return;
+  const nextThreadId = generateThreadId();
+  state.threadId = nextThreadId;
+  writeStorage(THREAD_STORAGE_KEY, nextThreadId);
+  state.messages = [];
+  state.streamError = null;
+  state.historyLoading = false;
+  renderChatMessages();
+  onSwitchToChat?.();
+  chatInputEl?.focus();
+}
+
+export async function clearCurrentThreadContext(): Promise<boolean> {
+  if (state.isStreaming) return false;
+  const res = await fetch(`${API_BASE}/chat/history/${encodeURIComponent(state.threadId)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) {
+    throw new Error(`Server error: ${res.status}`);
+  }
+  state.messages = [];
+  state.streamError = null;
+  state.historyLoading = false;
+  renderChatMessages();
+  return true;
+}
+
+export function focusChatInputIfReady(): void {
+  if (state.activeTab === 'chat' && !state.historyLoading && !state.isStreaming) {
+    chatInputEl?.focus();
+  }
+}
+
+export function initChatPanel(container: HTMLElement): void {
+  panelEl = container;
+  clearChildren(panelEl);
+
+  // Header
+  const header = el('div', { className: 'chat-header' });
+  const title = el('span', { className: 'chat-header-title', text: 'Communication Channel' });
+  const actions = el('div', { className: 'chat-header-actions' });
+
+  msgCountEl = el('span', { className: 'chat-header-meta', id: 'msg-count', text: '0 MESSAGES' });
+
+  refreshBriefingBtnEl = el('button', {
+    className: 'new-chat-btn briefing-header-btn',
+    id: 'refresh-briefing-btn',
+    title: 'Check or refresh proactive briefing',
+    attrs: { type: 'button', 'data-action': 'refresh-briefing' },
+  });
+  const refreshIcon = el('span');
+  setStaticSvg(refreshIcon, ICONS.refresh);
+  refreshBriefingBtnEl.append(refreshIcon, el('span', { text: 'BRIEFING' }));
+
+  newChatBtnEl = el('button', {
+    className: 'new-chat-btn',
+    id: 'new-chat-btn',
+    title: 'Start a fresh conversation thread',
+    attrs: { type: 'button', 'data-action': 'new-chat' },
+  });
+  const plusIcon = el('span');
+  setStaticSvg(plusIcon, ICONS.plus);
+  newChatBtnEl.append(plusIcon, el('span', { text: 'NEW CHAT' }));
+
+  actions.append(msgCountEl, refreshBriefingBtnEl, newChatBtnEl);
+  header.append(title, actions);
+
+  // Proactive briefing slot
+  briefingSlot = el('div', { className: 'briefing-slot', id: 'briefing-slot' });
+  briefingSlot.style.display = 'none';
+  initBriefingSlot(
+    briefingSlot,
+    (prompt) => {
+      void sendChatMessage(prompt);
+    },
+    updateHeaderControls
+  );
+
+  // Messages area
+  messagesContainer = el('div', { className: 'chat-messages', id: 'chat-messages' });
+
+  // Stream error banner slot
+  errorSlot = el('div', { className: 'stream-error-slot', id: 'chat-stream-error' });
+  errorSlot.style.display = 'none';
+
+  // Input area
+  const inputArea = el('div', { className: 'chat-input-area' });
+  const wrapper = el('div', { className: 'chat-input-wrapper' });
+  chatInputEl = el('input', {
+    className: 'chat-input',
+    id: 'chat-input',
+    attrs: {
+      type: 'text',
+      placeholder: 'Restoring conversation history...',
+      autocomplete: 'off',
+    },
+  });
+  sendBtnEl = el('button', {
+    className: 'chat-send-btn',
+    id: 'send-btn',
+    attrs: { type: 'button', 'data-action': 'send-chat' },
+  });
+  setStaticSvg(sendBtnEl, ICONS.send);
+  wrapper.append(chatInputEl, sendBtnEl);
+
+  const hint = el('div', {
+    className: 'chat-input-hint',
+    text: 'PRESS ENTER TO SEND · POWERED BY LANGGRAPH',
+  });
+  inputArea.append(wrapper, hint);
+
+  panelEl.append(header, briefingSlot, messagesContainer, errorSlot, inputArea);
+
+  // Attach listeners ONCE on panel root and input
+  chatInputEl.addEventListener('keydown', (event: KeyboardEvent) => {
+    if (event.key === 'Enter' && !event.shiftKey && !state.isStreaming) {
+      event.preventDefault();
+      void sendChatMessage();
+    }
+  });
+
+  panelEl.addEventListener('click', (event) => {
+    const target = (event.target as HTMLElement | null)?.closest<HTMLElement>(
+      '[data-action], .welcome-chip'
+    );
+    if (!target) return;
+
+    if (target.classList.contains('welcome-chip')) {
+      const prompt = target.dataset.prompt;
+      if (prompt) void sendChatMessage(prompt);
+      return;
+    }
+
+    const action = target.dataset.action;
+    if (action === 'send-chat') {
+      void sendChatMessage();
+    } else if (action === 'new-chat') {
+      startNewConversation();
+    } else if (action === 'refresh-briefing') {
+      void fetchBriefing(true);
+    } else if (action === 'retry-stream') {
+      void retryFailedStream();
+    } else if (action === 'dismiss-stream-error') {
+      state.streamError = null;
+      renderStreamErrorBanner();
+    }
+  });
+
+  renderChatMessages();
+}
