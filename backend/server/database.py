@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import enum
 import os
+import re
 import uuid
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
@@ -23,9 +24,11 @@ from sqlalchemy import (
     String,
     Text,
     Time,
+    UniqueConstraint,
     Uuid,
     and_,
     create_engine,
+    or_,
     text,
 )
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
@@ -86,6 +89,22 @@ class TaskStatus(str, enum.Enum):
     completed = "completed"
 
 
+ALLOWED_MEMORY_CATEGORIES = frozenset(
+    {
+        "preference",
+        "lifestyle",
+        "wardrobe",
+        "health",
+        "nutrition",
+        "routine",
+        "goal",
+        "fact",
+    }
+)
+
+ALLOWED_MEMORY_SOURCES = frozenset({"explicit", "auto_extracted"})
+
+
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------
@@ -132,6 +151,43 @@ class Task(Base):
 
     def __repr__(self) -> str:
         return f"<Task(id={self.id}, title='{self.title}', status='{self.status}')>"
+
+
+class UserMemory(Base):
+    """Long-term personal user memory scoped by user_id and unique key."""
+
+    __tablename__ = "user_memories"
+    __table_args__ = (
+        UniqueConstraint("user_id", "key", name="uq_user_memory_user_key"),
+    )
+
+    id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(String(120), nullable=False, default="default_user", index=True)
+    category = Column(String(50), nullable=False)
+    key = Column(String(120), nullable=False)
+    content = Column(Text, nullable=False)
+    source = Column(String(30), nullable=False, default="explicit")
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+    def to_dict(self) -> dict:
+        """Convert memory record to a dictionary for serialization."""
+        return {
+            "id": str(self.id),
+            "user_id": self.user_id,
+            "category": self.category,
+            "key": self.key,
+            "content": self.content,
+            "source": self.source,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+    def __repr__(self) -> str:
+        return (
+            f"<UserMemory(id={self.id}, user_id='{self.user_id}', "
+            f"category='{self.category}', key='{self.key}')>"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -454,3 +510,235 @@ def delete_task_record(task_id: str) -> tuple[Optional[str], str]:
         title = task.title
         session.delete(task)
         return title, "ok"
+
+
+# ---------------------------------------------------------------------------
+# Long-Term User Memory Helpers
+# ---------------------------------------------------------------------------
+def normalize_memory_key(key: str) -> str:
+    """Normalize a memory key to lowercase snake_case, max 120 characters."""
+    if not isinstance(key, str):
+        return ""
+    cleaned = re.sub(r"[^a-z0-9]+", "_", key.strip().lower()).strip("_")
+    return cleaned[:120].strip("_")
+
+
+def validate_memory_category(category: str) -> str:
+    """Validate and normalize memory category against ALLOWED_MEMORY_CATEGORIES."""
+    if not isinstance(category, str):
+        raise ValueError("Memory category must be a string")
+    normalized = category.strip().lower()
+    if normalized not in ALLOWED_MEMORY_CATEGORIES:
+        allowed = ", ".join(sorted(ALLOWED_MEMORY_CATEGORIES))
+        raise ValueError(f"Invalid memory category '{category}'. Allowed: {allowed}")
+    return normalized
+
+
+def upsert_memory(
+    category: str,
+    key: str,
+    content: str,
+    source: str = "explicit",
+    user_id: str = "default_user",
+) -> dict:
+    """Insert or update a user memory by (user_id, normalized_key)."""
+    norm_category = validate_memory_category(category)
+    norm_key = normalize_memory_key(key)
+    if not norm_key:
+        raise ValueError("Memory key cannot be empty after normalization")
+
+    clean_content = (content or "").strip()
+    if not clean_content:
+        raise ValueError("Memory content cannot be empty")
+
+    clean_source = (source or "explicit").strip().lower()
+    if clean_source not in ALLOWED_MEMORY_SOURCES:
+        raise ValueError(f"Invalid memory source '{source}'")
+
+    scoped_user_id = (user_id or "default_user").strip() or "default_user"
+
+    with get_db_session() as session:
+        existing = (
+            session.query(UserMemory)
+            .filter(
+                and_(
+                    UserMemory.user_id == scoped_user_id,
+                    UserMemory.key == norm_key,
+                )
+            )
+            .first()
+        )
+        if existing:
+            existing.category = norm_category
+            existing.content = clean_content
+            existing.source = clean_source
+            existing.updated_at = utcnow()
+            session.flush()
+            return existing.to_dict()
+
+        record = UserMemory(
+            user_id=scoped_user_id,
+            category=norm_category,
+            key=norm_key,
+            content=clean_content,
+            source=clean_source,
+        )
+        session.add(record)
+        session.flush()
+        return record.to_dict()
+
+
+def update_memory(
+    memory_id: str,
+    content: Optional[str] = None,
+    category: Optional[str] = None,
+    user_id: str = "default_user",
+) -> Optional[dict]:
+    """Update an existing memory record by UUID, scoped to user_id."""
+    parsed_id = parse_uuid(memory_id)
+    if parsed_id is None:
+        raise ValueError("Invalid memory ID")
+
+    norm_category: Optional[str] = None
+    if category is not None:
+        norm_category = validate_memory_category(category)
+
+    clean_content: Optional[str] = None
+    if content is not None:
+        clean_content = content.strip()
+        if not clean_content:
+            raise ValueError("Memory content cannot be empty")
+
+    scoped_user_id = (user_id or "default_user").strip() or "default_user"
+
+    with get_db_session() as session:
+        record = (
+            session.query(UserMemory)
+            .filter(
+                and_(
+                    UserMemory.id == parsed_id,
+                    UserMemory.user_id == scoped_user_id,
+                )
+            )
+            .first()
+        )
+        if not record:
+            return None
+
+        if clean_content is not None:
+            record.content = clean_content
+        if norm_category is not None:
+            record.category = norm_category
+        record.updated_at = utcnow()
+        session.flush()
+        return record.to_dict()
+
+
+def list_memories(
+    category: Optional[str] = None,
+    query: Optional[str] = None,
+    limit: int = 100,
+    offset: int = 0,
+    user_id: str = "default_user",
+) -> list[dict]:
+    """List user memories filtered by category/search query, ordered by most recently updated."""
+    scoped_user_id = (user_id or "default_user").strip() or "default_user"
+    norm_category: Optional[str] = None
+    if category is not None and category.strip():
+        norm_category = validate_memory_category(category)
+
+    with get_db_session() as session:
+        q = session.query(UserMemory).filter(UserMemory.user_id == scoped_user_id)
+
+        if norm_category is not None:
+            q = q.filter(UserMemory.category == norm_category)
+
+        if query is not None and query.strip():
+            pattern = f"%{query.strip()}%"
+            q = q.filter(
+                or_(
+                    UserMemory.key.ilike(pattern),
+                    UserMemory.content.ilike(pattern),
+                    UserMemory.category.ilike(pattern),
+                )
+            )
+
+        q = q.order_by(UserMemory.updated_at.desc(), UserMemory.created_at.desc())
+        q = q.offset(max(0, int(offset))).limit(max(1, min(int(limit), 500)))
+        return [m.to_dict() for m in q.all()]
+
+
+def delete_memory(memory_id_or_key: str, user_id: str = "default_user") -> bool:
+    """Delete a user memory by UUID or normalized key, scoped to user_id."""
+    if not memory_id_or_key or not str(memory_id_or_key).strip():
+        return False
+
+    scoped_user_id = (user_id or "default_user").strip() or "default_user"
+    parsed_id = parse_uuid(memory_id_or_key)
+
+    with get_db_session() as session:
+        if parsed_id is not None:
+            record = (
+                session.query(UserMemory)
+                .filter(
+                    and_(
+                        UserMemory.id == parsed_id,
+                        UserMemory.user_id == scoped_user_id,
+                    )
+                )
+                .first()
+            )
+        else:
+            norm_key = normalize_memory_key(str(memory_id_or_key))
+            if not norm_key:
+                return False
+            record = (
+                session.query(UserMemory)
+                .filter(
+                    and_(
+                        UserMemory.key == norm_key,
+                        UserMemory.user_id == scoped_user_id,
+                    )
+                )
+                .first()
+            )
+
+        if not record:
+            return False
+
+        session.delete(record)
+        return True
+
+
+def _render_memory_groups(grouped: dict[str, list[str]]) -> str:
+    """Render category-grouped memory lines into a compact prompt block."""
+    sections: list[str] = []
+    for cat, items in grouped.items():
+        sections.append(f"[{cat}]\n" + "\n".join(items))
+    return "\n".join(sections)
+
+
+def get_memory_summary(user_id: str = "default_user", max_chars: int = 1500) -> str:
+    """Return a compact, category-grouped summary of recent memories within max_chars."""
+    if max_chars <= 0:
+        return ""
+
+    memories = list_memories(limit=500, user_id=user_id)
+    if not memories:
+        return ""
+
+    grouped: dict[str, list[str]] = {}
+    for mem in memories:
+        cat = mem["category"]
+        line = f"- {mem['key']}: {mem['content']}"
+        bucket = grouped.setdefault(cat, [])
+        bucket.append(line)
+
+        candidate = _render_memory_groups(grouped)
+        if len(candidate) > max_chars:
+            bucket.pop()
+            if not bucket:
+                del grouped[cat]
+            break
+
+    return _render_memory_groups(grouped)

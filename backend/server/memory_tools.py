@@ -1,0 +1,426 @@
+"""
+Amica — Long-Term Memory Tools & Background Extraction Pipeline
+Provides foreground LangChain tools for explicit memory management and a
+decoupled post-turn LangMem Core API extraction pipeline with privacy guardrails.
+"""
+
+from __future__ import annotations
+
+import contextvars
+import json
+import logging
+import re
+from typing import Any, Literal, Optional
+
+from langchain_core.tools import tool
+from langchain_google_genai import ChatGoogleGenerativeAI
+from langmem import create_memory_manager
+from pydantic import BaseModel
+
+from database import (
+    ALLOWED_MEMORY_CATEGORIES,
+    GEMINI_MODEL,
+    delete_memory,
+    list_memories,
+    normalize_memory_key,
+    upsert_memory,
+)
+
+logger = logging.getLogger("amica.memory")
+
+# Scopes foreground tool calls to the active request's server-resolved user_id
+current_user_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "current_user_id",
+    default="default_user",
+)
+
+
+def get_scoped_user_id() -> str:
+    """Return the current request-scoped user_id (defaulting to 'default_user')."""
+    return current_user_id_var.get() or "default_user"
+
+
+# ---------------------------------------------------------------------------
+# Foreground LangChain Tools (Explicit User-Driven Memory Actions)
+# ---------------------------------------------------------------------------
+@tool
+def save_memory(category: str, key: str, content: str) -> str:
+    """Explicitly save or update a durable personal fact or preference about the user.
+
+    Use this when the user explicitly shares or confirms durable personal details
+    (preferences, lifestyle, wardrobe, health/allergies, nutrition, routines, goals,
+    or personal facts). To update an existing memory cleanly, reuse its existing key.
+
+    Args:
+        category: One of 'preference', 'lifestyle', 'wardrobe', 'health',
+            'nutrition', 'routine', 'goal', 'fact'.
+        key: Concise snake_case identifier (e.g., 'diet_allergy_peanuts', 'style_favorite_color').
+        content: Clear natural-language statement of the fact.
+    """
+    try:
+        record = upsert_memory(
+            category=category,
+            key=key,
+            content=content,
+            source="explicit",
+            user_id=get_scoped_user_id(),
+        )
+        return f"✓ Memory saved ({record['category']} / {record['key']}): {record['content']}"
+    except Exception as e:
+        return f"✗ Error saving memory: {str(e)}"
+
+
+@tool
+def recall_memories(
+    query: Optional[str] = None,
+    category: Optional[str] = None,
+) -> str:
+    """Search stored long-term memories about the user.
+
+    Use this when you need older or more specific facts beyond the summary
+    already present in your system instructions.
+
+    Args:
+        query: Optional keyword or phrase to search across keys and content.
+        category: Optional category filter ('preference', 'lifestyle', 'wardrobe',
+            'health', 'nutrition', 'routine', 'goal', 'fact').
+    """
+    try:
+        memories = list_memories(
+            category=category,
+            query=query,
+            limit=50,
+            user_id=get_scoped_user_id(),
+        )
+        if not memories:
+            return "No stored memories matched your query."
+
+        lines = [f"Found {len(memories)} memory record(s):"]
+        for mem in memories:
+            lines.append(
+                f"- [{mem['category']}] {mem['key']} (id={mem['id']}, source={mem['source']}): "
+                f"{mem['content']}"
+            )
+        return "\n".join(lines)
+    except Exception as e:
+        return f"✗ Error recalling memories: {str(e)}"
+
+
+@tool
+def forget_memory(memory_id_or_key: str) -> str:
+    """Delete a stored long-term memory by its UUID or normalized key.
+
+    Use this when the user asks you to forget something or corrects an outdated fact
+    that should be removed completely.
+
+    Args:
+        memory_id_or_key: The UUID or snake_case key of the memory to delete.
+    """
+    try:
+        deleted = delete_memory(memory_id_or_key, user_id=get_scoped_user_id())
+        if not deleted:
+            return f"✗ Memory '{memory_id_or_key}' not found."
+        return f"✓ Memory '{memory_id_or_key}' has been forgotten."
+    except Exception as e:
+        return f"✗ Error deleting memory: {str(e)}"
+
+
+memory_tools = [save_memory, recall_memories, forget_memory]
+
+
+# ---------------------------------------------------------------------------
+# LangMem Core API Schema & Extraction Pipeline
+# ---------------------------------------------------------------------------
+class UserFact(BaseModel):
+    """Structured durable personal fact extracted via LangMem Core API."""
+
+    category: Literal[
+        "preference",
+        "lifestyle",
+        "wardrobe",
+        "health",
+        "nutrition",
+        "routine",
+        "goal",
+        "fact",
+    ]
+    key: str  # concise snake_case identifier
+    content: str  # concise first-person or factual statement
+    confidence: Literal["high", "medium", "low"]
+
+
+MEMORY_EXTRACTION_INSTRUCTIONS = """Extract ONLY durable, long-term personal facts stated directly by the user.
+
+STRICT RULES:
+1. Extract strictly from what the user stated about themselves (first-person durable facts, preferences, routines, wardrobe/style, nutrition, lifestyle, goals, or stable personal facts).
+2. Ignore facts about friends, family members, coworkers, or other third parties.
+3. Ignore hypotheticals, tentative ideas, or temporary states (e.g., "thinking of", "might", "maybe", "what if", "today I feel tired").
+4. Do NOT extract facts from unconfirmed assistant suggestions or guesses.
+5. Do NOT extract sensitive medical/health diagnoses or conditions automatically unless clearly non-sensitive general lifestyle/nutrition; if uncertain, set confidence="low".
+6. Consolidate with existing memories: if the user updates or corrects an existing fact, reuse the existing memory entry so it updates cleanly instead of creating duplicates.
+7. Use a concise snake_case identifier for `key` (e.g., `style_favorite_color`, `diet_vegetarian`, `routine_wake_time`).
+8. Set `confidence="high"` ONLY when the user explicitly and unambiguously states a durable personal fact. Otherwise use "medium" or "low".
+"""
+
+_GREETING_OR_ACK_PHRASES = frozenset(
+    {
+        "hi",
+        "hello",
+        "hey",
+        "hiya",
+        "yo",
+        "sup",
+        "good morning",
+        "good afternoon",
+        "good evening",
+        "good night",
+        "thanks",
+        "thank you",
+        "thx",
+        "ty",
+        "ok",
+        "okay",
+        "k",
+        "kk",
+        "sure",
+        "alright",
+        "got it",
+        "sounds good",
+        "cool",
+        "nice",
+        "great",
+        "awesome",
+        "bye",
+        "goodbye",
+        "see you",
+        "yes",
+        "no",
+        "yep",
+        "nope",
+        "yeah",
+        "nah",
+        "please",
+        "help",
+    }
+)
+
+_SHORT_CONFIRMATIONS = frozenset(
+    {
+        "yes",
+        "yeah",
+        "yep",
+        "yup",
+        "sure",
+        "ok",
+        "okay",
+        "that one",
+        "the first one",
+        "the second one",
+        "correct",
+        "right",
+        "exactly",
+        "please do",
+        "yes please",
+        "confirmed",
+    }
+)
+
+_PURE_TASK_CMD_RE = re.compile(
+    r"^(show|list|view|get|display|check|open|complete|finish|mark|delete|remove|cancel)"
+    r"\b.*\b(tasks?|schedule|calendar|conflicts?|availability|reminders?|todo)\b",
+    re.IGNORECASE,
+)
+
+_PERSONAL_DURABILITY_CUES_RE = re.compile(
+    r"\b(i am|i'm|im|usually|always|every day|every morning|every evening|"
+    r"every week|prefer|favorite|favourite|allergy|allergies|allergic|vegetarian|vegan|"
+    r"my routine|my goal|my diet|my style|my size|my preference|habit|love |hate |dislike )\b",
+    re.IGNORECASE,
+)
+
+_memory_llm: Any = None
+
+
+def get_memory_llm():
+    """Return a lazily-initialized Gemini chat model for background memory extraction."""
+    global _memory_llm
+    if _memory_llm is None:
+        _memory_llm = ChatGoogleGenerativeAI(model=GEMINI_MODEL, temperature=0)
+    return _memory_llm
+
+
+def get_memory_manager():
+    """Create the LangMem Core API memory manager configured with UserFact."""
+    return create_memory_manager(
+        get_memory_llm(),
+        schemas=[UserFact],
+        instructions=MEMORY_EXTRACTION_INSTRUCTIONS,
+        enable_inserts=True,
+        enable_updates=True,
+        enable_deletes=False,
+    )
+
+
+def _normalize_phrase(text: str) -> str:
+    return re.sub(r"[.!?,;:]+$", "", (text or "").strip().lower()).strip()
+
+
+def _is_short_confirmation(user_message: str) -> bool:
+    return _normalize_phrase(user_message) in _SHORT_CONFIRMATIONS
+
+
+def should_extract_memories(user_message: str) -> bool:
+    """Deterministic gate skipping greetings, acknowledgments, and pure task commands."""
+    if not user_message or not user_message.strip():
+        return False
+
+    normalized = _normalize_phrase(user_message)
+    if not normalized or len(normalized) < 8:
+        return False
+
+    if normalized in _GREETING_OR_ACK_PHRASES:
+        return False
+
+    if _PURE_TASK_CMD_RE.match(normalized) and not _PERSONAL_DURABILITY_CUES_RE.search(normalized):
+        return False
+
+    return True
+
+
+def _format_existing_memories(existing_memories: list[dict]) -> list[tuple[str, UserFact]]:
+    """Convert database memory dicts into (id, UserFact) tuples for LangMem consolidation."""
+    formatted: list[tuple[str, UserFact]] = []
+    for mem in existing_memories or []:
+        category = str(mem.get("category", "")).strip().lower()
+        key = str(mem.get("key", "")).strip()
+        content = str(mem.get("content", "")).strip()
+        mem_id = str(mem.get("id", "")).strip()
+        if not (mem_id and key and content and category in ALLOWED_MEMORY_CATEGORIES):
+            continue
+        formatted.append(
+            (
+                mem_id,
+                UserFact(
+                    category=category,  # type: ignore[arg-type]
+                    key=key,
+                    content=content,
+                    confidence="high",
+                ),
+            )
+        )
+    return formatted
+
+
+async def extract_memories_with_langmem(
+    user_message: str,
+    existing_memories: list[dict],
+    prev_assistant_question: Optional[str] = None,
+) -> list[UserFact]:
+    """Run LangMem Core API extraction strictly on user_message and unwrap ExtractedMemory items."""
+    messages: list[dict[str, str]] = []
+    if prev_assistant_question and prev_assistant_question.strip() and _is_short_confirmation(user_message):
+        messages.append({"role": "assistant", "content": prev_assistant_question.strip()})
+    messages.append({"role": "user", "content": user_message})
+
+    existing_tuples = _format_existing_memories(existing_memories)
+    manager = get_memory_manager()
+    raw_results = await manager.ainvoke(
+        {
+            "messages": messages,
+            "existing": existing_tuples,
+        }
+    )
+
+    facts: list[UserFact] = []
+    for item in raw_results or []:
+        content = getattr(item, "content", None)
+        if isinstance(content, UserFact):
+            facts.append(content)
+    return facts
+
+
+def validate_and_persist_memories(
+    candidates: list[UserFact],
+    user_id: str = "default_user",
+) -> int:
+    """Validate confidence, privacy guardrails, and categories, then upsert valid facts."""
+    scoped_user_id = (user_id or "default_user").strip() or "default_user"
+    existing_by_key = {
+        mem["key"]: (mem["category"], mem["content"])
+        for mem in list_memories(limit=500, user_id=scoped_user_id)
+    }
+
+    saved_count = 0
+    for candidate in candidates or []:
+        if not isinstance(candidate, UserFact):
+            continue
+
+        # Confidence filter: drop non-high confidence candidates
+        if candidate.confidence != "high":
+            continue
+
+        category = str(candidate.category).strip().lower()
+        # Sensitive health rule: never silently auto-extract health memories
+        if category == "health":
+            continue
+
+        if category not in ALLOWED_MEMORY_CATEGORIES:
+            continue
+
+        norm_key = normalize_memory_key(candidate.key)
+        clean_content = (candidate.content or "").strip()
+        if not norm_key or not clean_content:
+            continue
+
+        # Avoid overwriting explicit source or updated_at when LangMem echoes an unchanged memory
+        if existing_by_key.get(norm_key) == (category, clean_content):
+            continue
+
+        upsert_memory(
+            category=category,
+            key=norm_key,
+            content=clean_content,
+            source="auto_extracted",
+            user_id=scoped_user_id,
+        )
+        existing_by_key[norm_key] = (category, clean_content)
+        saved_count += 1
+
+    return saved_count
+
+
+async def run_background_memory_extraction(
+    user_message: str,
+    user_id: str = "default_user",
+    prev_assistant_question: Optional[str] = None,
+) -> int:
+    """Orchestrate gated LangMem extraction and guarded persistence without crashing."""
+    try:
+        is_confirmed_reply = bool(
+            prev_assistant_question
+            and prev_assistant_question.strip()
+            and _is_short_confirmation(user_message)
+        )
+        if not is_confirmed_reply and not should_extract_memories(user_message):
+            return 0
+
+        existing = list_memories(limit=100, user_id=user_id)
+        candidates = await extract_memories_with_langmem(
+            user_message=user_message,
+            existing_memories=existing,
+            prev_assistant_question=prev_assistant_question,
+        )
+        saved = validate_and_persist_memories(candidates, user_id=user_id)
+        if saved:
+            logger.info(
+                "Persisted %d auto-extracted memories for user_id=%s",
+                saved,
+                user_id,
+            )
+        return saved
+    except Exception:
+        logger.exception(
+            "Background memory extraction failed",
+            extra={"user_id": user_id},
+        )
+        return 0

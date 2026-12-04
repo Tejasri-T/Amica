@@ -12,7 +12,13 @@ import sys
 from datetime import datetime
 from typing import Annotated, Any, AsyncIterator, Literal, Optional, Sequence, TypedDict
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -21,8 +27,11 @@ from langgraph.prebuilt import ToolNode
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
-from database import DATABASE_URL_RAW, GEMINI_MODEL
+from database import DATABASE_URL_RAW, GEMINI_MODEL, get_memory_summary
+from memory_tools import current_user_id_var, get_scoped_user_id, memory_tools
 from task_tools import task_tools
+
+all_tools = [*task_tools, *memory_tools]
 
 
 # ---------------------------------------------------------------------------
@@ -44,7 +53,7 @@ def get_task_llm():
     """Return the tool-bound Gemini chat model instance."""
     global _task_llm
     if _task_llm is None:
-        _task_llm = ChatGoogleGenerativeAI(model=GEMINI_MODEL).bind_tools(task_tools)
+        _task_llm = ChatGoogleGenerativeAI(model=GEMINI_MODEL).bind_tools(all_tools)
     return _task_llm
 
 
@@ -61,13 +70,28 @@ You can assist users with everyday life tasks, organize their schedules, provide
 
 TASK AND SCHEDULE MANAGEMENT:
 
-You have access to the following tools:
+You have access to the following task tools:
 - add_task: Create a new task with title, description, due_date, due_time, duration_minutes, and priority.
 - get_tasks: Retrieve or list tasks with optional filters such as status, priority, due_date, and upcoming_days.
 - update_task: Update fields of an existing task by ID.
 - complete_task: Mark a task as completed by ID.
 - delete_task: Remove a task by ID.
 - check_conflicts: Check whether a time slot is available without creating a task.
+
+PERSONAL MEMORY AND CONTEXT:
+{memory_context_block}
+
+You have access to the following memory tools:
+- save_memory: Explicitly save or update a durable user fact (categories: preference, lifestyle, wardrobe, health, nutrition, routine, goal, fact) with a concise snake_case key.
+- recall_memories: Search stored long-term memories by keyword or category when you need details beyond the summary above.
+- forget_memory: Delete a stored memory by UUID or key when the user asks you to forget or remove it.
+
+RULES FOR LONG-TERM MEMORY:
+1. Personalize responses naturally using the Known User Context above without awkwardly repeating everything back.
+2. When the user shares new explicit durable personal info (preferences, routines, goals, wardrobe, nutrition, lifestyle, facts), call save_memory.
+3. When the user updates or contradicts an existing memory, call save_memory with the existing key to overwrite it cleanly instead of creating a duplicate.
+4. For sensitive or health-related facts (e.g., medical conditions, medications, allergies) or uncertain/tentative preferences, ask the user for confirmation before calling save_memory unless they are explicitly instructing you to remember it.
+5. When the user asks you to forget or delete a stored fact, call forget_memory.
 
 RULES FOR TASK MANAGEMENT:
 
@@ -87,10 +111,20 @@ RULES FOR TASK MANAGEMENT:
 Your overall goal is to act as a reliable personal life assistant who helps users organize their responsibilities, manage their time, and make everyday life easier while maintaining a friendly and supportive conversational experience."""
 
 
-def build_system_prompt(now: Optional[datetime] = None) -> str:
-    """Render the system prompt grounded with the current local date and time."""
+def build_system_prompt(
+    now: Optional[datetime] = None,
+    memory_summary: str = "",
+) -> str:
+    """Render the system prompt grounded with the current local date/time and user memory."""
     current = (now or datetime.now().astimezone()).strftime("%A, %Y-%m-%d %H:%M %Z").strip()
-    return AMICA_SYSTEM_PROMPT_TEMPLATE.format(current_datetime=current)
+    if memory_summary and memory_summary.strip():
+        memory_context_block = f"Known User Context:\n{memory_summary.strip()}"
+    else:
+        memory_context_block = "Known User Context:\n(No saved personal memories yet.)"
+    return AMICA_SYSTEM_PROMPT_TEMPLATE.format(
+        current_datetime=current,
+        memory_context_block=memory_context_block,
+    )
 
 
 def extract_text_content(content: Any) -> str:
@@ -114,8 +148,13 @@ def extract_text_content(content: Any) -> str:
 # Graph Nodes & Edges
 # ---------------------------------------------------------------------------
 async def task_agent_node(state: AgentState) -> dict:
-    """Invoke the assistant LLM with grounded system context and conversation history."""
-    task_messages = [SystemMessage(content=build_system_prompt()), *state["messages"]]
+    """Invoke the assistant LLM with grounded system context, memory summary, and chat history."""
+    user_id = get_scoped_user_id()
+    memory_summary = get_memory_summary(user_id=user_id, max_chars=1500)
+    task_messages = [
+        SystemMessage(content=build_system_prompt(memory_summary=memory_summary)),
+        *state["messages"],
+    ]
     response = await get_task_llm().ainvoke(task_messages)
     return {"messages": [response]}
 
@@ -132,7 +171,7 @@ def build_graph(checkpointer=None):
     """Build and compile the async LangGraph agent."""
     workflow = StateGraph(AgentState)
     workflow.add_node("task_agent", task_agent_node)
-    workflow.add_node("tool_executor", ToolNode(task_tools))
+    workflow.add_node("tool_executor", ToolNode(all_tools))
     workflow.set_entry_point("task_agent")
 
     workflow.add_conditional_edges(
@@ -235,27 +274,40 @@ async def shutdown_graph() -> None:
 # ---------------------------------------------------------------------------
 # Public Entry Points
 # ---------------------------------------------------------------------------
-async def run_agent(user_message: str, thread_id: str = "default") -> str:
+async def run_agent(
+    user_message: str,
+    thread_id: str = "default",
+    user_id: Optional[str] = None,
+) -> str:
     """Run the async agent graph for a single turn and return the final AI response."""
     if graph is None:
         await initialize_graph()
 
-    config = {"configurable": {"thread_id": thread_id}}
-    result = await graph.ainvoke(
-        {"messages": [HumanMessage(content=user_message)]},
-        config=config,
-    )
+    token = current_user_id_var.set(user_id) if user_id is not None else None
+    try:
+        config = {"configurable": {"thread_id": thread_id}}
+        result = await graph.ainvoke(
+            {"messages": [HumanMessage(content=user_message)]},
+            config=config,
+        )
 
-    for msg in reversed(result["messages"]):
-        if isinstance(msg, AIMessage) and msg.content:
-            text = extract_text_content(msg.content)
-            if text:
-                return text
+        for msg in reversed(result["messages"]):
+            if isinstance(msg, AIMessage) and msg.content:
+                text = extract_text_content(msg.content)
+                if text:
+                    return text
 
-    return "I'm sorry, I couldn't process that. Please try again."
+        return "I'm sorry, I couldn't process that. Please try again."
+    finally:
+        if token is not None:
+            current_user_id_var.reset(token)
 
 
-async def stream_agent(user_message: str, thread_id: str = "default") -> AsyncIterator[str]:
+async def stream_agent(
+    user_message: str,
+    thread_id: str = "default",
+    user_id: Optional[str] = None,
+) -> AsyncIterator[str]:
     """
     Async generator streaming the agent's final response token-by-token.
     Skips internal tool-call chunks.
@@ -263,39 +315,74 @@ async def stream_agent(user_message: str, thread_id: str = "default") -> AsyncIt
     if graph is None:
         await initialize_graph()
 
-    config = {"configurable": {"thread_id": thread_id}}
-    inputs = {"messages": [HumanMessage(content=user_message)]}
+    token = current_user_id_var.set(user_id) if user_id is not None else None
+    try:
+        config = {"configurable": {"thread_id": thread_id}}
+        inputs = {"messages": [HumanMessage(content=user_message)]}
 
-    token_count = 0
-    final_fallback_text = ""
+        token_count = 0
+        final_fallback_text = ""
 
-    async for event in graph.astream_events(inputs, config=config, version="v2"):
-        kind = event.get("event")
+        async for event in graph.astream_events(inputs, config=config, version="v2"):
+            kind = event.get("event")
 
-        if kind == "on_chat_model_stream":
-            chunk = event.get("data", {}).get("chunk")
-            if chunk is None:
-                continue
-            if getattr(chunk, "tool_call_chunks", None) or getattr(chunk, "tool_calls", None):
-                continue
+            if kind == "on_chat_model_stream":
+                chunk = event.get("data", {}).get("chunk")
+                if chunk is None:
+                    continue
+                if getattr(chunk, "tool_call_chunks", None) or getattr(chunk, "tool_calls", None):
+                    continue
 
-            text = extract_text_content(chunk.content)
+                text = extract_text_content(chunk.content)
+                if text:
+                    token_count += 1
+                    yield text
+
+            elif kind == "on_chain_end" and event.get("name") == "task_agent":
+                output = event.get("data", {}).get("output") or {}
+                msgs = output.get("messages") if isinstance(output, dict) else None
+                if msgs:
+                    last = msgs[-1]
+                    if isinstance(last, AIMessage) and not getattr(last, "tool_calls", None):
+                        candidate = extract_text_content(last.content)
+                        if candidate:
+                            final_fallback_text = candidate
+
+        if token_count == 0 and final_fallback_text:
+            yield final_fallback_text
+    finally:
+        if token is not None:
+            current_user_id_var.reset(token)
+
+
+async def get_thread_history(thread_id: str) -> list[dict[str, str]]:
+    """Return ordered {role, content} chat messages from the LangGraph checkpoint."""
+    if graph is None:
+        await initialize_graph()
+    if graph is None:
+        return []
+
+    state = await graph.aget_state({"configurable": {"thread_id": thread_id}})
+    values = getattr(state, "values", None) if state is not None else None
+    raw_messages = values.get("messages", []) if isinstance(values, dict) else []
+
+    history: list[dict[str, str]] = []
+    for msg in raw_messages:
+        if isinstance(msg, ToolMessage):
+            continue
+        if isinstance(msg, HumanMessage):
+            text = extract_text_content(msg.content).strip()
             if text:
-                token_count += 1
-                yield text
+                history.append({"role": "user", "content": text})
+        elif isinstance(msg, AIMessage):
+            text = extract_text_content(msg.content).strip()
+            has_tool_calls = bool(getattr(msg, "tool_calls", None))
+            if has_tool_calls and not text:
+                continue
+            if text:
+                history.append({"role": "assistant", "content": text})
 
-        elif kind == "on_chain_end" and event.get("name") == "task_agent":
-            output = event.get("data", {}).get("output") or {}
-            msgs = output.get("messages") if isinstance(output, dict) else None
-            if msgs:
-                last = msgs[-1]
-                if isinstance(last, AIMessage) and not getattr(last, "tool_calls", None):
-                    candidate = extract_text_content(last.content)
-                    if candidate:
-                        final_fallback_text = candidate
-
-    if token_count == 0 and final_fallback_text:
-        yield final_fallback_text
+    return history
 
 
 if __name__ == "__main__":

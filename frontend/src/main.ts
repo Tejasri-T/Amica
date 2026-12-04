@@ -4,7 +4,37 @@ import './style.css';
 // Configuration
 // ---------------------------------------------------------------------------
 const API_BASE = 'http://localhost:8000';
-const THREAD_ID = `session-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+const THREAD_STORAGE_KEY = 'amica_thread_id';
+const MEMORY_CATEGORIES = [
+  'preference',
+  'lifestyle',
+  'wardrobe',
+  'health',
+  'nutrition',
+  'routine',
+  'goal',
+  'fact',
+] as const;
+
+function generateThreadId(): string {
+  return `session-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+}
+
+function getOrCreateThreadId(): string {
+  try {
+    const stored = localStorage.getItem(THREAD_STORAGE_KEY);
+    if (stored && stored.trim()) {
+      return stored.trim();
+    }
+    const created = generateThreadId();
+    localStorage.setItem(THREAD_STORAGE_KEY, created);
+    return created;
+  } catch {
+    return generateThreadId();
+  }
+}
+
+let activeThreadId = getOrCreateThreadId();
 
 // ---------------------------------------------------------------------------
 // SVG Icons
@@ -40,7 +70,14 @@ const ICONS = {
   </svg>`,
   check: `<svg viewBox="0 0 20 20" fill="currentColor" width="16" height="16"><path fill-rule="evenodd" d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z" clip-rule="evenodd"/></svg>`,
   trash: `<svg viewBox="0 0 20 20" fill="currentColor" width="16" height="16"><path fill-rule="evenodd" d="M9 2a1 1 0 00-.894.553L7.382 4H4a1 1 0 000 2v10a2 2 0 002 2h8a2 2 0 002-2V6a1 1 0 100-2h-3.382l-.724-1.447A1 1 0 0011 2H9zM7 8a1 1 0 012 0v6a1 1 0 11-2 0V8zm5-1a1 1 0 00-1 1v6a1 1 0 102 0V8a1 1 0 00-1-1z" clip-rule="evenodd"/></svg>`,
+  edit: `<svg viewBox="0 0 20 20" fill="currentColor" width="16" height="16"><path d="M13.586 3.586a2 2 0 112.828 2.828l-.793.793-2.828-2.828.793-.793zM11.379 5.793L3 14.172V17h2.828l8.38-8.379-2.83-2.828z"/></svg>`,
+  plus: `<svg viewBox="0 0 20 20" fill="currentColor" width="14" height="14"><path fill-rule="evenodd" d="M10 3a1 1 0 011 1v5h5a1 1 0 110 2h-5v5a1 1 0 11-2 0v-5H4a1 1 0 110-2h5V4a1 1 0 011-1z" clip-rule="evenodd"/></svg>`,
   clock: `<svg viewBox="0 0 20 20" fill="currentColor" width="14" height="14"><path fill-rule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm1-12a1 1 0 10-2 0v4a1 1 0 00.293.707l2.828 2.829a1 1 0 101.415-1.415L11 9.586V6z" clip-rule="evenodd"/></svg>`,
+  emptyMemory: `<svg viewBox="0 0 80 80" fill="none" xmlns="http://www.w3.org/2000/svg">
+    <rect x="16" y="16" width="48" height="48" rx="6" stroke="#748b91" stroke-width="1.5" opacity="0.35"/>
+    <rect x="28" y="28" width="24" height="24" rx="2" stroke="#c1d1cf" stroke-width="1" opacity="0.3"/>
+    <circle cx="40" cy="40" r="4" fill="#8fa8a6" opacity="0.5"/>
+  </svg>`,
   emptyTasks: `<svg viewBox="0 0 80 80" fill="none" xmlns="http://www.w3.org/2000/svg">
     <rect x="16" y="10" width="48" height="60" rx="4" stroke="#748b91" stroke-width="1.5" opacity="0.3"/>
     <line x1="26" y1="28" x2="54" y2="28" stroke="#c1d1cf" stroke-width="1" opacity="0.2"/>
@@ -82,13 +119,32 @@ interface TaskItem {
   updated_at: string | null;
 }
 
+interface MemoryItem {
+  id: string;
+  user_id: string;
+  category: string;
+  key: string;
+  content: string;
+  source: string;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
 let messages: ChatMessage[] = [];
 let isLoading = false;
-let activePanel: 'chat' | 'tasks' | 'calendar' = 'chat';
+let historyLoading = true;
+let activePanel: 'chat' | 'tasks' | 'calendar' | 'memory' = 'chat';
 let tasksList: TaskItem[] = [];
 let scheduleList: TaskItem[] = [];
+let memoriesList: MemoryItem[] = [];
 let tasksLoading = false;
 let scheduleLoading = false;
+let memoriesLoading = false;
+let memoryError: string | null = null;
+let editingMemoryId: string | null = null;
+let editingMemoryContent = '';
+let editingMemoryCategory = 'preference';
+let memorySavingId: string | null = null;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -165,6 +221,135 @@ async function apiDeleteTask(taskId: string): Promise<void> {
 }
 
 // ---------------------------------------------------------------------------
+// API — Chat History & Thread Management
+// ---------------------------------------------------------------------------
+async function fetchChatHistory(): Promise<void> {
+  historyLoading = true;
+  renderApp();
+  try {
+    const res = await fetch(`${API_BASE}/chat/history/${encodeURIComponent(activeThreadId)}`);
+    if (!res.ok) throw new Error(`Server error: ${res.status}`);
+    const data = await res.json();
+    const raw: Array<{ role?: string; content?: string }> = Array.isArray(data.messages)
+      ? data.messages
+      : [];
+    messages = raw
+      .filter(
+        (m): m is { role: 'user' | 'assistant'; content: string } =>
+          (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim().length > 0
+      )
+      .map((m) => ({
+        role: m.role,
+        content: m.content,
+        timestamp: 'HISTORY',
+      }));
+  } catch (err) {
+    console.warn('Could not load chat history:', err);
+    messages = [];
+  }
+  historyLoading = false;
+  renderApp();
+}
+
+function startNewChat(): void {
+  if (isLoading) return;
+  const nextThreadId = generateThreadId();
+  activeThreadId = nextThreadId;
+  try {
+    localStorage.setItem(THREAD_STORAGE_KEY, nextThreadId);
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+  messages = [];
+  historyLoading = false;
+  activePanel = 'chat';
+  renderApp();
+}
+
+// ---------------------------------------------------------------------------
+// API — Long-Term Memories
+// ---------------------------------------------------------------------------
+async function fetchMemories(): Promise<void> {
+  memoriesLoading = true;
+  memoryError = null;
+  renderApp();
+  try {
+    const res = await fetch(`${API_BASE}/memories`);
+    if (!res.ok) throw new Error(`Server error: ${res.status}`);
+    const data = await res.json();
+    memoriesList = Array.isArray(data.memories) ? data.memories : [];
+  } catch (err) {
+    console.error('Failed to fetch memories:', err);
+    memoryError = 'Unable to load memories from the server.';
+    memoriesList = [];
+  }
+  memoriesLoading = false;
+  renderApp();
+}
+
+async function apiUpdateMemory(
+  memoryId: string,
+  content: string,
+  category: string
+): Promise<void> {
+  const trimmed = content.trim();
+  if (!trimmed) {
+    memoryError = 'Memory content cannot be empty.';
+    renderApp();
+    return;
+  }
+
+  memorySavingId = memoryId;
+  memoryError = null;
+  renderApp();
+
+  try {
+    const res = await fetch(`${API_BASE}/memories/${encodeURIComponent(memoryId)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: trimmed, category }),
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || `Server error: ${res.status}`);
+    }
+    const data = await res.json();
+    if (data.memory) {
+      memoriesList = memoriesList.map((m) => (m.id === memoryId ? data.memory : m));
+    } else {
+      await fetchMemories();
+    }
+    editingMemoryId = null;
+  } catch (err) {
+    console.error('Failed to update memory:', err);
+    memoryError = err instanceof Error ? err.message : 'Failed to update memory.';
+  }
+  memorySavingId = null;
+  renderApp();
+}
+
+async function apiDeleteMemory(memoryId: string): Promise<void> {
+  memoryError = null;
+  try {
+    const res = await fetch(`${API_BASE}/memories/${encodeURIComponent(memoryId)}`, {
+      method: 'DELETE',
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || `Server error: ${res.status}`);
+    }
+    memoriesList = memoriesList.filter((m) => m.id !== memoryId);
+    if (editingMemoryId === memoryId) {
+      editingMemoryId = null;
+    }
+  } catch (err) {
+    console.error('Failed to delete memory:', err);
+    memoryError = err instanceof Error ? err.message : 'Failed to delete memory.';
+  }
+  renderApp();
+}
+
+// ---------------------------------------------------------------------------
 // API — Streaming
 // ---------------------------------------------------------------------------
 
@@ -176,7 +361,7 @@ async function* streamMessage(message: string): AsyncGenerator<string, void> {
   const res = await fetch(`${API_BASE}/chat/stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ message, thread_id: THREAD_ID }),
+    body: JSON.stringify({ message, thread_id: activeThreadId }),
   });
 
   if (!res.ok) {
@@ -236,7 +421,7 @@ async function sendMessage(message: string): Promise<string> {
     const res = await fetch(`${API_BASE}/chat`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message, thread_id: THREAD_ID }),
+      body: JSON.stringify({ message, thread_id: activeThreadId }),
     });
 
     if (!res.ok) {
@@ -310,7 +495,7 @@ function renderApp(): void {
         </div>
         <div class="sidebar-section">
           <div class="sidebar-label">System</div>
-          <div class="sidebar-item" data-panel="memory" id="nav-memory">
+          <div class="sidebar-item ${activePanel === 'memory' ? 'active' : ''}" data-panel="memory" id="nav-memory">
             ${ICONS.memory}
             <span>Memory</span>
           </div>
@@ -325,11 +510,17 @@ function renderApp(): void {
       <section class="hud-chat" id="hud-chat" style="display: ${activePanel === 'chat' ? 'flex' : 'none'}">
         <div class="chat-header">
           <span class="chat-header-title">Communication Channel</span>
-          <span class="chat-header-meta" id="msg-count">${messages.length} MESSAGES</span>
+          <div class="chat-header-actions">
+            <span class="chat-header-meta" id="msg-count">${messages.length} MESSAGES</span>
+            <button class="new-chat-btn" id="new-chat-btn" ${isLoading || historyLoading ? 'disabled' : ''} title="Start a fresh conversation thread">
+              ${ICONS.plus}
+              <span>NEW CHAT</span>
+            </button>
+          </div>
         </div>
 
         <div class="chat-messages" id="chat-messages">
-          ${messages.length === 0 ? renderWelcome() : renderMessages()}
+          ${historyLoading ? renderChatHydrating() : messages.length === 0 ? renderWelcome() : renderMessages()}
         </div>
 
         <div class="chat-input-area">
@@ -338,11 +529,11 @@ function renderApp(): void {
               type="text"
               class="chat-input"
               id="chat-input"
-              placeholder="Enter your message..."
+              placeholder="${historyLoading ? 'Restoring conversation history...' : 'Enter your message...'}"
               autocomplete="off"
-              ${isLoading ? 'disabled' : ''}
+              ${isLoading || historyLoading ? 'disabled' : ''}
             />
-            <button class="chat-send-btn" id="send-btn" ${isLoading ? 'disabled' : ''}>
+            <button class="chat-send-btn" id="send-btn" ${isLoading || historyLoading ? 'disabled' : ''}>
               ${ICONS.send}
             </button>
           </div>
@@ -359,11 +550,29 @@ function renderApp(): void {
       <section class="hud-panel" id="hud-schedule" style="display: ${activePanel === 'calendar' ? 'flex' : 'none'}">
         ${renderSchedulePanel()}
       </section>
+
+      <!-- Memory Panel -->
+      <section class="hud-panel" id="hud-memory" style="display: ${activePanel === 'memory' ? 'flex' : 'none'}">
+        ${renderMemoryPanel()}
+      </section>
     </main>
   `;
 
   bindEvents();
   scrollToBottom();
+}
+
+function renderChatHydrating(): string {
+  return `
+    <div class="panel-loading">
+      <div class="typing-indicator">
+        <div class="typing-dot"></div>
+        <div class="typing-dot"></div>
+        <div class="typing-dot"></div>
+      </div>
+      <span>Restoring conversation history...</span>
+    </div>
+  `;
 }
 
 function renderWelcome(): string {
@@ -597,6 +806,147 @@ function renderSchedulePanel(): string {
   return html;
 }
 
+// ---------------------------------------------------------------------------
+// Memory Panel
+// ---------------------------------------------------------------------------
+function renderMemoryPanel(): string {
+  if (memoriesLoading) {
+    return `
+      <div class="panel-header">
+        <span class="panel-header-title">Personal Memory</span>
+        <span class="panel-header-meta">LOADING...</span>
+      </div>
+      <div class="panel-content">
+        <div class="panel-loading">
+          <div class="typing-indicator">
+            <div class="typing-dot"></div>
+            <div class="typing-dot"></div>
+            <div class="typing-dot"></div>
+          </div>
+          <span>Fetching stored memories...</span>
+        </div>
+      </div>
+    `;
+  }
+
+  const errorBanner = memoryError
+    ? `<div class="memory-error-banner">${escapeHtml(memoryError)}</div>`
+    : '';
+
+  if (memoriesList.length === 0) {
+    return `
+      <div class="panel-header">
+        <span class="panel-header-title">Personal Memory</span>
+        <span class="panel-header-meta">0 FACTS</span>
+      </div>
+      <div class="panel-content">
+        ${errorBanner}
+        <div class="panel-empty">
+          <div class="panel-empty-icon">${ICONS.emptyMemory}</div>
+          <div class="panel-empty-title">No Memories Stored</div>
+          <div class="panel-empty-sub">Share preferences, routines, dietary notes, or goals in chat.<br>Amica will remember them here for you to inspect, edit, or remove.</div>
+        </div>
+      </div>
+    `;
+  }
+
+  const grouped: Record<string, MemoryItem[]> = {};
+  for (const mem of memoriesList) {
+    const cat = mem.category || 'fact';
+    if (!grouped[cat]) grouped[cat] = [];
+    grouped[cat].push(mem);
+  }
+
+  const orderedCategories = [
+    ...MEMORY_CATEGORIES.filter((c) => grouped[c]?.length),
+    ...Object.keys(grouped).filter(
+      (c) => !MEMORY_CATEGORIES.includes(c as (typeof MEMORY_CATEGORIES)[number])
+    ),
+  ];
+
+  let html = `
+    <div class="panel-header">
+      <span class="panel-header-title">Personal Memory</span>
+      <span class="panel-header-meta">${memoriesList.length} STORED</span>
+    </div>
+    <div class="panel-content">
+      ${errorBanner}
+  `;
+
+  for (const category of orderedCategories) {
+    const items = grouped[category] || [];
+    html += `<div class="memory-category-group">`;
+    html += `<div class="task-section-label">${escapeHtml(category.toUpperCase())} (${items.length})</div>`;
+    html += `<div class="memory-list">`;
+    for (const mem of items) {
+      html += renderMemoryCard(mem);
+    }
+    html += `</div></div>`;
+  }
+
+  html += `</div>`;
+  return html;
+}
+
+function renderMemoryCard(mem: MemoryItem): string {
+  const isEditing = editingMemoryId === mem.id;
+  const isSaving = memorySavingId === mem.id;
+  const sourceLabel = mem.source === 'auto_extracted' ? 'AUTO' : 'EXPLICIT';
+  const sourceClass = mem.source === 'auto_extracted' ? 'memory-source-auto' : 'memory-source-explicit';
+
+  if (isEditing) {
+    const options = MEMORY_CATEGORIES.map(
+      (cat) =>
+        `<option value="${cat}" ${cat === editingMemoryCategory ? 'selected' : ''}>${cat.toUpperCase()}</option>`
+    ).join('');
+
+    return `
+      <div class="memory-card memory-card-editing" data-memory-id="${escapeHtml(mem.id)}">
+        <div class="memory-card-top">
+          <span class="memory-key">${escapeHtml(mem.key)}</span>
+          <span class="memory-source-badge ${sourceClass}">${sourceLabel}</span>
+        </div>
+        <div class="memory-edit-form">
+          <select class="memory-edit-select" id="memory-edit-category-${escapeHtml(mem.id)}" ${isSaving ? 'disabled' : ''}>
+            ${options}
+          </select>
+          <input
+            type="text"
+            class="memory-edit-input"
+            id="memory-edit-input-${escapeHtml(mem.id)}"
+            value="${escapeHtml(editingMemoryContent)}"
+            ${isSaving ? 'disabled' : ''}
+          />
+          <div class="memory-edit-actions">
+            <button class="memory-btn memory-save-btn" data-memory-id="${escapeHtml(mem.id)}" ${isSaving ? 'disabled' : ''}>
+              ${isSaving ? 'SAVING...' : 'SAVE'}
+            </button>
+            <button class="memory-btn memory-cancel-btn" data-memory-id="${escapeHtml(mem.id)}" ${isSaving ? 'disabled' : ''}>
+              CANCEL
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="memory-card" data-memory-id="${escapeHtml(mem.id)}">
+      <div class="memory-card-body">
+        <div class="memory-card-top">
+          <span class="memory-key">${escapeHtml(mem.key)}</span>
+          <span class="memory-source-badge ${sourceClass}">${sourceLabel}</span>
+        </div>
+        <div class="memory-content">${escapeHtml(mem.content)}</div>
+      </div>
+      <div class="memory-card-actions">
+        <button class="task-action-btn memory-edit-btn" data-memory-id="${escapeHtml(mem.id)}" title="Edit memory">${ICONS.edit}</button>
+        <button class="task-action-btn task-delete-btn memory-delete-btn" data-memory-id="${escapeHtml(mem.id)}" title="Delete memory">${ICONS.trash}</button>
+      </div>
+    </div>
+  `;
+}
+
 function renderMessages(): string {
   let html = '';
 
@@ -661,15 +1011,96 @@ function bindEvents(): void {
   // Sidebar navigation — switch panels
   document.querySelectorAll('.sidebar-item').forEach((item) => {
     item.addEventListener('click', () => {
-      const panel = (item as HTMLElement).dataset.panel as typeof activePanel;
-      if (panel === 'chat' || panel === 'tasks' || panel === 'calendar') {
+      const panel = (item as HTMLElement).dataset.panel as typeof activePanel | 'settings';
+      if (panel === 'chat' || panel === 'tasks' || panel === 'calendar' || panel === 'memory') {
         activePanel = panel;
         if (panel === 'tasks') fetchTasks();
         else if (panel === 'calendar') fetchSchedule();
+        else if (panel === 'memory') fetchMemories();
         else renderApp();
       }
     });
   });
+
+  // New Chat button
+  document.getElementById('new-chat-btn')?.addEventListener('click', () => {
+    startNewChat();
+  });
+
+  // Memory action buttons
+  document.querySelectorAll('.memory-edit-btn').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const memId = (btn as HTMLElement).dataset.memoryId;
+      const target = memoriesList.find((m) => m.id === memId);
+      if (target) {
+        editingMemoryId = target.id;
+        editingMemoryContent = target.content;
+        editingMemoryCategory = target.category;
+        memoryError = null;
+        renderApp();
+      }
+    });
+  });
+
+  document.querySelectorAll('.memory-delete-btn').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const memId = (btn as HTMLElement).dataset.memoryId;
+      if (memId) apiDeleteMemory(memId);
+    });
+  });
+
+  document.querySelectorAll('.memory-save-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const memId = (btn as HTMLElement).dataset.memoryId;
+      if (!memId) return;
+      const inputEl = document.getElementById(`memory-edit-input-${memId}`) as HTMLInputElement | null;
+      const selectEl = document.getElementById(`memory-edit-category-${memId}`) as HTMLSelectElement | null;
+      const nextContent = inputEl ? inputEl.value : editingMemoryContent;
+      const nextCategory = selectEl ? selectEl.value : editingMemoryCategory;
+      apiUpdateMemory(memId, nextContent, nextCategory);
+    });
+  });
+
+  document.querySelectorAll('.memory-cancel-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      editingMemoryId = null;
+      memoryError = null;
+      renderApp();
+    });
+  });
+
+  if (editingMemoryId) {
+    const activeEditInput = document.getElementById(
+      `memory-edit-input-${editingMemoryId}`
+    ) as HTMLInputElement | null;
+    const activeEditSelect = document.getElementById(
+      `memory-edit-category-${editingMemoryId}`
+    ) as HTMLSelectElement | null;
+
+    activeEditInput?.addEventListener('input', () => {
+      editingMemoryContent = activeEditInput.value;
+    });
+    activeEditSelect?.addEventListener('change', () => {
+      editingMemoryCategory = activeEditSelect.value;
+    });
+    activeEditInput?.addEventListener('keydown', (e: KeyboardEvent) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        apiUpdateMemory(
+          editingMemoryId!,
+          activeEditInput.value,
+          activeEditSelect ? activeEditSelect.value : editingMemoryCategory
+        );
+      } else if (e.key === 'Escape') {
+        editingMemoryId = null;
+        memoryError = null;
+        renderApp();
+      }
+    });
+    activeEditInput?.focus();
+  }
 
   // Task action buttons
   document.querySelectorAll('.task-complete-btn').forEach((btn) => {
@@ -688,15 +1119,17 @@ function bindEvents(): void {
     });
   });
 
-  // Focus input
-  input?.focus();
+  // Focus chat input when chat is active and not editing memory
+  if (activePanel === 'chat' && !historyLoading) {
+    input?.focus();
+  }
 }
 
 async function handleSend(overrideText?: string): Promise<void> {
   const input = document.getElementById('chat-input') as HTMLInputElement;
   const text = overrideText || input?.value.trim();
 
-  if (!text || isLoading) return;
+  if (!text || isLoading || historyLoading) return;
 
   // Add user message
   messages.push({
@@ -775,4 +1208,4 @@ setInterval(() => {
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
-renderApp();
+fetchChatHistory();
