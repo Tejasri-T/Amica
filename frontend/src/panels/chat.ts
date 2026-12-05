@@ -1,5 +1,6 @@
 import { clearChildren, el, setStaticSvg } from '../dom';
 import { ICONS } from '../icons';
+import { attachStreamingCursor, renderMarkdownInto } from '../markdown';
 import {
   API_BASE,
   THREAD_STORAGE_KEY,
@@ -52,7 +53,13 @@ function createMessageElement(msg: ChatMessage): HTMLElement {
     className: 'message-sender',
     text: msg.role === 'user' ? 'YOU' : 'AMICA',
   });
-  const bubble = el('div', { className: 'message-bubble', text: msg.content });
+  const bubble =
+    msg.role === 'assistant'
+      ? el('div', { className: 'message-bubble markdown-body' })
+      : el('div', { className: 'message-bubble', text: msg.content });
+  if (msg.role === 'assistant') {
+    renderMarkdownInto(bubble, msg.content);
+  }
   const timeEl = el('div', { className: 'message-time', text: msg.timestamp });
   wrap.append(sender, bubble, timeEl);
   return wrap;
@@ -156,20 +163,21 @@ export function renderChatMessages(): void {
 function buildStreamingAssistantElements(): {
   root: HTMLElement;
   bubble: HTMLElement;
-  textNode: Text;
   cursor: HTMLElement;
   timeEl: HTMLElement;
 } {
   const root = el('div', { className: 'chat-message assistant' });
   const sender = el('div', { className: 'message-sender', text: 'AMICA' });
-  const bubble = el('div', { className: 'message-bubble streaming', id: 'streaming-bubble' });
-  const textNode = document.createTextNode('');
+  const bubble = el('div', {
+    className: 'message-bubble markdown-body streaming',
+    id: 'streaming-bubble',
+  });
   const cursor = el('span', { className: 'streaming-cursor' });
   const timeEl = el('div', { className: 'message-time', text: getTimeString() });
 
-  bubble.append(textNode, cursor);
+  bubble.appendChild(cursor);
   root.append(sender, bubble, timeEl);
-  return { root, bubble, textNode, cursor, timeEl };
+  return { root, bubble, cursor, timeEl };
 }
 
 async function* streamMessage(message: string, requestId: string): AsyncGenerator<string, void> {
@@ -250,7 +258,6 @@ async function executeStreamAttempt(
   let assistantMsg: ChatMessage;
   let assistantIndex: number;
   let bubble: HTMLElement;
-  let textNode: Text;
   let cursor: HTMLElement;
   let timeEl: HTMLElement;
 
@@ -270,7 +277,7 @@ async function executeStreamAttempt(
     } else {
       messagesContainer.appendChild(built.root);
     }
-    ({ bubble, textNode, cursor, timeEl } = built);
+    ({ bubble, cursor, timeEl } = built);
   } else {
     assistantMsg = {
       role: 'assistant',
@@ -281,22 +288,47 @@ async function executeStreamAttempt(
     assistantIndex = state.messages.length - 1;
     const built = buildStreamingAssistantElements();
     messagesContainer.appendChild(built.root);
-    ({ bubble, textNode, cursor, timeEl } = built);
+    ({ bubble, cursor, timeEl } = built);
   }
 
   updateHeaderControls();
   scrollToBottom();
 
   let receivedTokens = false;
+  let rafId: number | null = null;
+
+  const renderStreamingMarkdown = (includeCursor: boolean): void => {
+    renderMarkdownInto(bubble, assistantMsg.content);
+    if (includeCursor) {
+      attachStreamingCursor(bubble, cursor);
+    }
+    scrollToBottom();
+  };
+
+  const scheduleStreamingRender = (): void => {
+    if (rafId !== null) return;
+    rafId = window.requestAnimationFrame(() => {
+      rafId = null;
+      renderStreamingMarkdown(true);
+    });
+  };
+
+  const cancelScheduledRender = (): void => {
+    if (rafId !== null) {
+      window.cancelAnimationFrame(rafId);
+      rafId = null;
+    }
+  };
 
   try {
     for await (const token of streamMessage(prompt, requestId)) {
       receivedTokens = true;
       assistantMsg.content += token;
-      textNode.appendData(token);
-      scrollToBottom();
+      scheduleStreamingRender();
     }
 
+    cancelScheduledRender();
+    renderStreamingMarkdown(false);
     assistantMsg.timestamp = getTimeString();
     timeEl.textContent = assistantMsg.timestamp;
     bubble.classList.remove('streaming');
@@ -307,6 +339,7 @@ async function executeStreamAttempt(
     void fetchBriefing(false);
   } catch (err) {
     console.error('Streaming error:', err);
+    cancelScheduledRender();
     bubble.classList.remove('streaming');
     bubble.removeAttribute('id');
     cursor.remove();
@@ -318,6 +351,8 @@ async function executeStreamAttempt(
       if (domNode) domNode.remove();
       state.messages.splice(assistantIndex, 1);
       keptIndex = null;
+    } else {
+      renderStreamingMarkdown(false);
     }
 
     const detail =

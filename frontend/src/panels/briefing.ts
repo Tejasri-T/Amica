@@ -1,5 +1,6 @@
 import { clearChildren, el, setStaticSvg } from '../dom';
 import { ICONS } from '../icons';
+import { renderMarkdownInto } from '../markdown';
 import {
   API_BASE,
   DISMISSED_BRIEFING_KEY,
@@ -110,7 +111,9 @@ export function renderBriefingCard(): void {
   card.appendChild(header);
 
   if (briefing.summary) {
-    card.appendChild(el('div', { className: 'briefing-summary', text: briefing.summary }));
+    const summaryEl = el('div', { className: 'briefing-summary markdown-body' });
+    renderMarkdownInto(summaryEl, briefing.summary);
+    card.appendChild(summaryEl);
   }
 
   if (Array.isArray(briefing.items) && briefing.items.length > 0) {
