@@ -384,6 +384,9 @@ function renderLlmRouletteCard(): HTMLElement {
 
 export function renderSettingsPanel(): void {
   if (!panelEl) return;
+  const prevContent = panelEl.querySelector<HTMLElement>('.panel-content');
+  const prevScrollTop = prevContent ? prevContent.scrollTop : 0;
+
   clearChildren(panelEl);
 
   panelEl.appendChild(createPanelHeader('System Settings', 'THREAD, HEALTH & LLM ROULETTE'));
@@ -488,6 +491,13 @@ export function renderSettingsPanel(): void {
   grid.append(threadCard, healthCard, renderLlmRouletteCard());
   content.appendChild(grid);
   panelEl.appendChild(content);
+
+  if (prevScrollTop > 0) {
+    content.style.scrollBehavior = 'auto';
+    content.scrollTop = prevScrollTop;
+    void content.scrollTop;
+    content.style.scrollBehavior = '';
+  }
 }
 
 export async function runBackendHealthCheck(): Promise<void> {
@@ -529,7 +539,7 @@ export async function fetchLlmStatus(): Promise<void> {
   llmLoading = true;
   renderSettingsPanel();
   try {
-    const res = await fetch(`${API_BASE}/llm/status`);
+    const res = await fetch(`${API_BASE}/llm/status`, { cache: 'no-store' });
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
@@ -582,7 +592,7 @@ async function moveModelInPool(
   index: number,
   dir: number
 ): Promise<void> {
-  if (!llmStatus) return;
+  if (llmBusy || !llmStatus) return;
   const current = llmStatus.pools[pool] || [];
   const targetIdx = index + dir;
   if (targetIdx < 0 || targetIdx >= current.length) return;

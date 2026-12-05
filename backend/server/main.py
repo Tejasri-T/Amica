@@ -32,6 +32,7 @@ from agent import (
 )
 from database import (
     ALLOWED_ORIGINS,
+    clear_llm_router_preferences,
     complete_task_record,
     delete_memory,
     delete_task_record,
@@ -40,7 +41,9 @@ from database import (
     init_db,
     list_memories,
     list_task_records,
+    load_llm_router_preferences,
     parse_uuid,
+    save_llm_router_preferences,
     update_memory,
     validate_memory_category,
 )
@@ -437,6 +440,73 @@ async def _resolve_prev_assistant_question(
     return None
 
 
+def _apply_persisted_llm_preferences() -> None:
+    """Restore persisted model pool ordering and routing strategy onto the active registry."""
+    try:
+        prefs = load_llm_router_preferences()
+    except Exception:
+        logger.warning(
+            "Could not load persisted LLM router preferences; using config defaults",
+            exc_info=True,
+        )
+        return
+
+    pool_orders = prefs.get("pool_orders") or {}
+    saved_strategy = prefs.get("strategy")
+    if not pool_orders and not saved_strategy:
+        return
+
+    registry = get_router_registry()
+    snapshot = registry.get_status_snapshot()
+    pools_snapshot = snapshot.get("pools") or {}
+    current_strategy = snapshot.get("strategy")
+
+    strategy_to_apply: Optional[Literal["priority", "round_robin"]] = (
+        saved_strategy if saved_strategy in ("priority", "round_robin") else None
+    )
+    applied_strategy = False
+
+    for pool_name in ("chat", "memory"):
+        current_ids = [m["id"] for m in pools_snapshot.get(pool_name, [])]
+        if not current_ids:
+            continue
+
+        saved_order = pool_orders.get(pool_name) if isinstance(pool_orders, dict) else None
+        if saved_order:
+            current_set = set(current_ids)
+            seen: set[str] = set()
+            merged_order: list[str] = []
+            for mid in saved_order:
+                if mid in current_set and mid not in seen:
+                    merged_order.append(mid)
+                    seen.add(mid)
+            for mid in current_ids:
+                if mid not in seen:
+                    merged_order.append(mid)
+                    seen.add(mid)
+        else:
+            merged_order = current_ids
+
+        needs_strategy_update = bool(
+            strategy_to_apply
+            and not applied_strategy
+            and strategy_to_apply != current_strategy
+        )
+        if merged_order != current_ids or needs_strategy_update:
+            try:
+                registry.reorder_models(
+                    pool_name=pool_name,
+                    ordered_ids=merged_order,
+                    strategy=strategy_to_apply if needs_strategy_update else None,
+                )
+                if needs_strategy_update:
+                    applied_strategy = True
+            except ValueError as exc:
+                logger.warning(
+                    "Skipping persisted order for pool '%s': %s", pool_name, exc
+                )
+
+
 # ---------------------------------------------------------------------------
 # Lifespan — initialize DB and async graph on startup, close pool on shutdown
 # ---------------------------------------------------------------------------
@@ -445,6 +515,7 @@ async def lifespan(app: FastAPI):
     """Initialize database and async agent graph on startup."""
     print("[*] Starting Amica backend...")
     init_db()
+    _apply_persisted_llm_preferences()
     await initialize_graph()
     print("[OK] Amica backend ready!")
     yield
@@ -600,6 +671,15 @@ async def update_llm_model_order(
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+    try:
+        save_llm_router_preferences(
+            pool_orders={body.pool: [m["id"] for m in models]},
+            strategy=body.strategy,
+        )
+    except Exception:
+        logger.warning("Failed to persist LLM router preferences", exc_info=True)
+
     return {
         "pool": body.pool,
         "models": models,
@@ -634,6 +714,13 @@ async def reload_llm_router_config(user_id: str = Depends(get_current_user_id)):
         raise HTTPException(
             status_code=400,
             detail=registry.sanitize_log_message(str(exc)),
+        )
+    try:
+        clear_llm_router_preferences()
+    except Exception:
+        logger.warning(
+            "Failed to clear persisted LLM router preferences on reload",
+            exc_info=True,
         )
     return {"reloaded": True, "status": registry.get_status_snapshot()}
 
