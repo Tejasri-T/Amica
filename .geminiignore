@@ -1,0 +1,57 @@
+# Antigravity / Gemini session ignore rules
+# Keeps large dependency trees, caches, build artifacts, and secrets out of context.
+
+# Dependencies & virtual environments
+node_modules/
+**/node_modules/
+myenv/
+backend/myenv/
+.venv/
+venv/
+env/
+
+# Python caches & test artifacts
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Frontend build outputs & caches
+dist/
+dist-ssr/
+frontend/dist/
+frontend/dist-ssr/
+.vite/
+*.tsbuildinfo
+
+# Secrets & environment files
+.env
+.env.*
+**/.env
+**/.env.*
+
+# Logs & OS/editor metadata
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# VCS & archived/scratch files
+.git/
+extra_files/
+backend/extra_files/
+
+
+todo.txt
+
