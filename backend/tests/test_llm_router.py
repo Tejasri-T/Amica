@@ -22,15 +22,19 @@ from unittest.mock import MagicMock, patch
 from fastapi.testclient import TestClient
 from langchain_core.callbacks import (
     AsyncCallbackManagerForLLMRun,
+    BaseCallbackHandler,
     CallbackManagerForLLMRun,
 )
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.load import dumpd
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tools import tool
+from langchain_core.tracers.context import collect_runs
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import END, StateGraph
+from langgraph.prebuilt import ToolNode
 from langmem import create_memory_manager
 from pydantic import BaseModel, ConfigDict, PrivateAttr
 
@@ -185,6 +189,26 @@ class _FakeProviderChatModel(BaseChatModel):
 
         mock_runnable.ainvoke = _ainvoke
         return mock_runnable
+
+
+class _BindingProviderChatModel(_FakeProviderChatModel):
+    """Test provider chat model whose bind_tools returns a real RunnableBinding."""
+
+    def bind_tools(
+        self,
+        tools: Sequence[Any],
+        *,
+        tool_choice: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Any:
+        self._bound_calls.append(
+            {
+                "tools": list(tools),
+                "tool_choice": tool_choice,
+                "kwargs": dict(kwargs),
+            }
+        )
+        return self.bind(tools=list(tools), **kwargs)
 
 
 class _FakeClock:
@@ -360,6 +384,66 @@ class TestCompatibilitySpike(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(streamed_texts, ["Hello ", "world", "!"])
         self.assertEqual(len(end_messages), 1)
         self.assertEqual(end_messages[0].content, "Hello world!")
+
+    async def test_3b_langgraph_astream_events_v2_with_bind_tools_runnable_binding_no_duplicates(
+        self,
+    ) -> None:
+        chunks = [
+            AIMessageChunk(content="That makes "),
+            AIMessageChunk(content="my heart "),
+            AIMessageChunk(content="happy!"),
+        ]
+        cfg = RouterConfig(
+            roulette_enabled=True,
+            providers={
+                "google": [KeyConfig(key_id="google#1", provider="google", secret="g-1")]
+            },
+            pools={
+                "chat": [
+                    ModelCandidateConfig(
+                        id="gemini-flash",
+                        provider="google",
+                        model="gemini-2.5-flash",
+                        timeout_seconds=5.0,
+                    )
+                ],
+                "memory": [],
+            },
+        )
+        fake = _BindingProviderChatModel(stream_chunks=chunks)
+        registry = LLMRouterRegistry(
+            cfg,
+            client_factory=lambda cand, key, t, temp: fake,
+        )
+        routed = get_routed_chat_llm(registry=registry).bind_tools([_spike_ping])
+
+        async def _node(state: _SpikeState) -> dict[str, Any]:
+            res = await routed.ainvoke(state["messages"])
+            return {"messages": [res]}
+
+        builder = StateGraph(_SpikeState)
+        builder.add_node("chat", _node)
+        builder.set_entry_point("chat")
+        builder.add_edge("chat", END)
+        graph = builder.compile()
+
+        streamed_texts: list[str] = []
+        end_messages: list[Any] = []
+        async for event in graph.astream_events(
+            {"messages": [HumanMessage(content="hi")]},
+            version="v2",
+        ):
+            kind = event.get("event")
+            if kind == "on_chat_model_stream":
+                chunk = event.get("data", {}).get("chunk")
+                if chunk is not None and chunk.content:
+                    streamed_texts.append(chunk.content)
+            elif kind == "on_chat_model_end":
+                end_messages.append(event.get("data", {}).get("output"))
+
+        self.assertEqual(streamed_texts, ["That makes ", "my heart ", "happy!"])
+        self.assertEqual(len(end_messages), 1)
+        self.assertEqual(end_messages[0].content, "That makes my heart happy!")
 
     async def test_4_langmem_and_with_structured_output_delegation(self) -> None:
         structured_calls: list[dict[str, Any]] = []
@@ -1152,6 +1236,321 @@ class TestStreamingAndConcurrency(unittest.IsolatedAsyncioTestCase):
         for t in threads:
             t.join()
         self.assertEqual(errors, [])
+
+    async def test_concurrent_astream_and_graph_events_isolated_no_duplicates(self) -> None:
+        registry, models = self._make_registry()
+
+        async def _stream_by_prompt(messages, **kwargs):
+            prompt_text = str(messages[-1].content)
+            for part in (f"[{prompt_text}:1]", f"[{prompt_text}:2]"):
+                await asyncio.sleep(0.005)
+                yield AIMessageChunk(content=part)
+
+        models[("gemini-flash", "google#1")] = _BindingProviderChatModel(
+            astream_fn=_stream_by_prompt
+        )
+        routed = get_routed_chat_llm(registry=registry).bind_tools([_spike_ping])
+
+        async def _node(state: _SpikeState) -> dict[str, Any]:
+            res = await routed.ainvoke(state["messages"])
+            return {"messages": [res]}
+
+        builder = StateGraph(_SpikeState)
+        builder.add_node("chat", _node)
+        builder.set_entry_point("chat")
+        builder.add_edge("chat", END)
+        graph = builder.compile()
+
+        sentinel_cfg = {"tags": ["outer-sentinel"], "callbacks": []}
+        outer_token = var_child_runnable_config.set(sentinel_cfg)
+        try:
+            async def _run_graph(idx: int) -> tuple[list[str], Any]:
+                tokens: list[str] = []
+                async for ev in graph.astream_events(
+                    {"messages": [HumanMessage(content=f"req-{idx}")]},
+                    version="v2",
+                ):
+                    if ev.get("event") == "on_chat_model_stream":
+                        chunk = ev.get("data", {}).get("chunk")
+                        if chunk is not None and chunk.content:
+                            tokens.append(str(chunk.content))
+                return tokens, var_child_runnable_config.get()
+
+            async def _run_direct(idx: int) -> tuple[list[str], Any]:
+                tokens: list[str] = []
+                async for chunk in routed.astream([HumanMessage(content=f"dir-{idx}")]):
+                    if chunk.content:
+                        tokens.append(str(chunk.content))
+                return tokens, var_child_runnable_config.get()
+
+            graph_results = await asyncio.gather(*[_run_graph(i) for i in range(6)])
+            direct_results = await asyncio.gather(*[_run_direct(i) for i in range(6)])
+
+            for idx, (tokens, restored_cfg) in enumerate(graph_results):
+                self.assertEqual(tokens, [f"[req-{idx}:1]", f"[req-{idx}:2]"])
+                self.assertIs(restored_cfg, sentinel_cfg)
+
+            for idx, (tokens, restored_cfg) in enumerate(direct_results):
+                self.assertEqual(tokens, [f"[dir-{idx}:1]", f"[dir-{idx}:2]"])
+                self.assertIs(restored_cfg, sentinel_cfg)
+
+            self.assertIs(var_child_runnable_config.get(), sentinel_cfg)
+        finally:
+            var_child_runnable_config.reset(outer_token)
+
+    async def test_stream_cancellation_restores_context_and_preserves_health(self) -> None:
+        registry, models = self._make_registry()
+        started = asyncio.Event()
+        closed = asyncio.Event()
+
+        async def _slow_stream(*args, **kwargs):
+            try:
+                yield AIMessageChunk(content="first ")
+                started.set()
+                await asyncio.sleep(10)
+                yield AIMessageChunk(content="never")
+            finally:
+                closed.set()
+
+        models[("gemini-flash", "google#1")] = _BindingProviderChatModel(astream_fn=_slow_stream)
+        routed = get_routed_chat_llm(registry=registry).bind_tools([_spike_ping])
+
+        sentinel_cfg = {"tags": ["cancel-sentinel"], "callbacks": []}
+        outer_token = var_child_runnable_config.set(sentinel_cfg)
+        try:
+            collected: list[str] = []
+
+            async def _consume() -> None:
+                async for chunk in routed.astream([HumanMessage(content="hi")]):
+                    if chunk.content:
+                        collected.append(str(chunk.content))
+
+            task = asyncio.create_task(_consume())
+            await started.wait()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+            await asyncio.wait_for(closed.wait(), timeout=1.0)
+            self.assertEqual(collected, ["first "])
+            self.assertIs(var_child_runnable_config.get(), sentinel_cfg)
+
+            snap = registry.get_status_snapshot()
+            self.assertEqual(
+                snap["counters"],
+                {"success_count": 0, "failure_count": 0, "fallback_count": 0},
+            )
+            self.assertEqual(snap["providers"]["google"][0]["status"], "healthy")
+            self.assertEqual(snap["pools"]["chat"][0]["status"], "healthy")
+        finally:
+            var_child_runnable_config.reset(outer_token)
+
+    async def test_stream_exception_restores_var_child_runnable_config(self) -> None:
+        registry, models = self._make_registry()
+
+        async def _mid_error(*args, **kwargs):
+            yield AIMessageChunk(content="chunk-1 ")
+            raise _FakeProviderError("Stream broke mid-flight", status_code=503)
+
+        models[("gemini-flash", "google#1")] = _BindingProviderChatModel(astream_fn=_mid_error)
+        routed = get_routed_chat_llm(registry=registry).bind_tools([_spike_ping])
+
+        async def _node(state: _SpikeState) -> dict[str, Any]:
+            res = await routed.ainvoke(state["messages"])
+            return {"messages": [res]}
+
+        builder = StateGraph(_SpikeState)
+        builder.add_node("chat", _node)
+        builder.set_entry_point("chat")
+        builder.add_edge("chat", END)
+        graph = builder.compile()
+
+        sentinel_cfg = {"tags": ["exception-sentinel"], "callbacks": []}
+        outer_token = var_child_runnable_config.set(sentinel_cfg)
+        try:
+            streamed: list[str] = []
+            with self.assertRaises(_FakeProviderError):
+                async for ev in graph.astream_events(
+                    {"messages": [HumanMessage(content="hi")]},
+                    version="v2",
+                ):
+                    if ev.get("event") == "on_chat_model_stream":
+                        chunk = ev.get("data", {}).get("chunk")
+                        if chunk is not None and chunk.content:
+                            streamed.append(str(chunk.content))
+
+            self.assertEqual(streamed, ["chunk-1 "])
+            self.assertIs(var_child_runnable_config.get(), sentinel_cfg)
+        finally:
+            var_child_runnable_config.reset(outer_token)
+
+    async def test_tool_call_streaming_with_bind_tools_and_langgraph_loop(self) -> None:
+        registry, models = self._make_registry()
+        turn = {"count": 0}
+
+        async def _tool_then_answer(messages, **kwargs):
+            turn["count"] += 1
+            if turn["count"] == 1:
+                yield AIMessageChunk(
+                    content="",
+                    tool_call_chunks=[
+                        {
+                            "name": "_spike_ping",
+                            "args": '{"target": "db"}',
+                            "id": "call_ping_1",
+                            "index": 0,
+                        }
+                    ],
+                )
+            else:
+                yield AIMessageChunk(content="Checked ")
+                yield AIMessageChunk(content="pong:db!")
+
+        models[("gemini-flash", "google#1")] = _BindingProviderChatModel(
+            astream_fn=_tool_then_answer
+        )
+        routed = get_routed_chat_llm(registry=registry).bind_tools([_spike_ping])
+
+        async def _agent_node(state: _SpikeState) -> dict[str, Any]:
+            res = await routed.ainvoke(state["messages"])
+            return {"messages": [res]}
+
+        def _route(state: _SpikeState) -> str:
+            last = state["messages"][-1]
+            if isinstance(last, AIMessage) and getattr(last, "tool_calls", None):
+                return "tools"
+            return END
+
+        builder = StateGraph(_SpikeState)
+        builder.add_node("agent", _agent_node)
+        builder.add_node("tools", ToolNode([_spike_ping]))
+        builder.set_entry_point("agent")
+        builder.add_conditional_edges("agent", _route, {"tools": "tools", END: END})
+        builder.add_edge("tools", "agent")
+        graph = builder.compile()
+
+        streamed_text: list[str] = []
+        end_outputs: list[Any] = []
+        async for ev in graph.astream_events(
+            {"messages": [HumanMessage(content="ping db")]},
+            version="v2",
+        ):
+            kind = ev.get("event")
+            if kind == "on_chat_model_stream":
+                chunk = ev.get("data", {}).get("chunk")
+                if chunk is None:
+                    continue
+                if getattr(chunk, "tool_call_chunks", None) or getattr(chunk, "tool_calls", None):
+                    continue
+                if chunk.content:
+                    streamed_text.append(str(chunk.content))
+            elif kind == "on_chat_model_end":
+                end_outputs.append(ev.get("data", {}).get("output"))
+
+        self.assertEqual(turn["count"], 2)
+        self.assertEqual(streamed_text, ["Checked ", "pong:db!"])
+        self.assertEqual(len(end_outputs), 2)
+        self.assertEqual(end_outputs[0].tool_calls[0]["name"], "_spike_ping")
+        self.assertEqual(end_outputs[1].content, "Checked pong:db!")
+
+    async def test_stream_failover_with_bind_tools_runnable_binding_no_duplicates(self) -> None:
+        registry, models = self._make_registry()
+
+        async def _fail_before_output(*args, **kwargs):
+            yield AIMessageChunk(content="")
+            raise _FakeProviderError("Upstream overloaded", status_code=503)
+
+        models[("gemini-flash", "google#1")] = _BindingProviderChatModel(
+            astream_fn=_fail_before_output
+        )
+        models[("gpt-mini", "openai#1")] = _BindingProviderChatModel(
+            stream_chunks=[
+                AIMessageChunk(content="Fallback "),
+                AIMessageChunk(content="stream "),
+                AIMessageChunk(content="ok"),
+            ]
+        )
+        routed = get_routed_chat_llm(registry=registry).bind_tools([_spike_ping])
+
+        async def _node(state: _SpikeState) -> dict[str, Any]:
+            res = await routed.ainvoke(state["messages"])
+            return {"messages": [res]}
+
+        builder = StateGraph(_SpikeState)
+        builder.add_node("chat", _node)
+        builder.set_entry_point("chat")
+        builder.add_edge("chat", END)
+        graph = builder.compile()
+
+        streamed_text: list[str] = []
+        async for ev in graph.astream_events(
+            {"messages": [HumanMessage(content="hi")]},
+            version="v2",
+        ):
+            if ev.get("event") == "on_chat_model_stream":
+                chunk = ev.get("data", {}).get("chunk")
+                if chunk is not None and chunk.content:
+                    streamed_text.append(str(chunk.content))
+
+        self.assertEqual(streamed_text, ["Fallback ", "stream ", "ok"])
+        self.assertEqual(registry.get_status_snapshot()["counters"]["fallback_count"], 1)
+
+    async def test_tracing_and_custom_callbacks_receive_canonical_events_once(self) -> None:
+        class _RecordingHandler(BaseCallbackHandler):
+            def __init__(self) -> None:
+                self.starts: list[str] = []
+                self.tokens: list[str] = []
+                self.ends: list[str] = []
+
+            def on_chat_model_start(self, serialized, messages, **kwargs) -> None:
+                self.starts.append(str((serialized or {}).get("name") or ""))
+
+            def on_llm_new_token(self, token, **kwargs) -> None:
+                self.tokens.append(str(token))
+
+            def on_llm_end(self, response, **kwargs) -> None:
+                self.ends.append(response.generations[0][0].text)
+
+        registry, models = self._make_registry()
+        models[("gemini-flash", "google#1")] = _BindingProviderChatModel(
+            stream_chunks=[AIMessageChunk(content="Trace "), AIMessageChunk(content="ok")]
+        )
+        routed = get_routed_chat_llm(registry=registry).bind_tools([_spike_ping])
+
+        async def _node(state: _SpikeState) -> dict[str, Any]:
+            res = await routed.ainvoke(state["messages"])
+            return {"messages": [res]}
+
+        builder = StateGraph(_SpikeState)
+        builder.add_node("chat", _node)
+        builder.set_entry_point("chat")
+        builder.add_edge("chat", END)
+        graph = builder.compile()
+
+        handler = _RecordingHandler()
+        with collect_runs() as cb:
+            events = [
+                ev
+                async for ev in graph.astream_events(
+                    {"messages": [HumanMessage(content="hi")]},
+                    config={"callbacks": [handler], "tags": ["trace-check"]},
+                    version="v2",
+                )
+            ]
+
+        stream_events = [
+            str(ev["data"]["chunk"].content)
+            for ev in events
+            if ev.get("event") == "on_chat_model_stream"
+            and ev.get("data", {}).get("chunk") is not None
+            and ev["data"]["chunk"].content
+        ]
+        self.assertEqual(stream_events, ["Trace ", "ok"])
+        self.assertEqual(handler.starts, ["RoutedChatModel"])
+        self.assertEqual(handler.tokens, ["Trace ", "ok", ""])
+        self.assertEqual(handler.ends, ["Trace ok"])
+        run_names = {r.name for r in cb.traced_runs}
+        self.assertIn("RoutedChatModel", run_names)
 
 
 # ---------------------------------------------------------------------------

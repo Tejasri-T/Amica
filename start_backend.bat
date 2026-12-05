@@ -1,6 +1,8 @@
 @echo off
+setlocal
+cd /d "%~dp0"
 echo ============================================
-echo  AMICA — Startup Script
+echo  AMICA - Startup Script
 echo ============================================
 echo.
 
@@ -31,5 +33,11 @@ echo   PostgreSQL is healthy!
 echo [3/3] Starting backend server...
 echo.
 cd backend\server
-call ..\myenv\Scripts\activate
-python -m uvicorn main:app --host 0.0.0.0 --port 8000 --loop main:selector_loop_factory --reload
+if not exist "..\myenv\Scripts\python.exe" (
+    echo ERROR: Virtual environment not found at backend\myenv\Scripts\python.exe
+    pause
+    exit /b 1
+)
+set "VIRTUAL_ENV=%CD%\..\myenv"
+set "PATH=%VIRTUAL_ENV%\Scripts;%PATH%"
+"..\myenv\Scripts\python.exe" -m uvicorn main:app --host 0.0.0.0 --port 8000 --loop main:selector_loop_factory --reload

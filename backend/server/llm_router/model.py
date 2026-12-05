@@ -20,6 +20,7 @@ from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 from langchain_core.runnables import Runnable, RunnableConfig
+from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tools import BaseTool
 from pydantic import ConfigDict, PrivateAttr
 
@@ -58,6 +59,73 @@ def _extract_child_config(
         if metadata and not child.get("metadata"):
             child["metadata"] = dict(metadata)
     return child
+
+
+@contextlib.contextmanager
+def _suppress_inherited_config_callbacks():
+    """Clear callbacks in LangChain's contextvar config so concrete bindings do not re-emit events."""
+    existing = var_child_runnable_config.get()
+    if existing is None:
+        yield
+        return
+    sanitized: RunnableConfig = {**existing, "callbacks": []}
+    sanitized.pop("run_id", None)
+    sanitized.pop("run_name", None)
+    token = var_child_runnable_config.set(sanitized)
+    try:
+        yield
+    finally:
+        var_child_runnable_config.reset(token)
+
+
+async def _invoke_concrete_model(
+    model: Any,
+    messages: list[BaseMessage],
+    child_config: RunnableConfig,
+    stop: Optional[list[str]],
+    kwargs: dict[str, Any],
+    timeout: Optional[float] = None,
+) -> ChatResult:
+    """Invoke a concrete model or RunnableBinding while suppressing duplicate callback emission."""
+    with _suppress_inherited_config_callbacks():
+        coro = model.ainvoke(messages, config=child_config, stop=stop, **kwargs)
+        result = await (
+            asyncio.wait_for(coro, timeout=timeout) if timeout is not None else coro
+        )
+    if isinstance(result, AIMessage):
+        return ChatResult(generations=[ChatGeneration(message=result)])
+    raise TypeError(f"Expected AIMessage from concrete model, got {type(result)!r}")
+
+
+async def _stream_concrete_chunks(
+    model: Any,
+    messages: list[BaseMessage],
+    child_config: RunnableConfig,
+    stop: Optional[list[str]],
+    kwargs: dict[str, Any],
+) -> AsyncIterator[ChatGenerationChunk]:
+    """Stream chunks from a concrete model or binding while suppressing duplicate callback emission."""
+    stream_iter: Optional[AsyncIterator[Any]] = None
+    try:
+        with _suppress_inherited_config_callbacks():
+            stream_iter = model.astream(
+                messages, config=child_config, stop=stop, **kwargs
+            )
+        while True:
+            with _suppress_inherited_config_callbacks():
+                try:
+                    raw_chunk = await anext(stream_iter)
+                except StopAsyncIteration:
+                    break
+            yield (
+                raw_chunk
+                if isinstance(raw_chunk, ChatGenerationChunk)
+                else ChatGenerationChunk(message=raw_chunk)
+            )
+    finally:
+        if stream_iter is not None and hasattr(stream_iter, "aclose"):
+            with contextlib.suppress(Exception), _suppress_inherited_config_callbacks():
+                await stream_iter.aclose()
 
 
 def _extract_chunk_text(content: Any) -> str:
@@ -431,20 +499,18 @@ class RoutedChatModel(BaseChatModel):
 
         if self._concrete_factory is not None:
             model = self._prepare_concrete_model(self._concrete_factory())
-            result = await model.ainvoke(messages, config=child_config, stop=stop, **kwargs)
-            if isinstance(result, AIMessage):
-                return ChatResult(generations=[ChatGeneration(message=result)])
-            raise TypeError(f"Expected AIMessage from concrete model, got {type(result)!r}")
+            return await _invoke_concrete_model(model, messages, child_config, stop, kwargs)
 
         async def _execute(_target: AttemptTarget, concrete: Any, attempt_timeout: float) -> ChatResult:
             model = self._prepare_concrete_model(concrete)
-            result = await asyncio.wait_for(
-                model.ainvoke(messages, config=child_config, stop=stop, **kwargs),
+            return await _invoke_concrete_model(
+                model,
+                messages,
+                child_config,
+                stop,
+                kwargs,
                 timeout=attempt_timeout,
             )
-            if isinstance(result, AIMessage):
-                return ChatResult(generations=[ChatGeneration(message=result)])
-            raise TypeError(f"Expected AIMessage from concrete model, got {type(result)!r}")
 
         return await self._run_with_failover(
             _execute,
@@ -463,8 +529,10 @@ class RoutedChatModel(BaseChatModel):
 
         if self._concrete_factory is not None:
             model = self._prepare_concrete_model(self._concrete_factory())
-            async for chunk in model.astream(messages, config=child_config, stop=stop, **kwargs):
-                yield chunk if isinstance(chunk, ChatGenerationChunk) else ChatGenerationChunk(message=chunk)
+            async for gen_chunk in _stream_concrete_chunks(
+                model, messages, child_config, stop, kwargs
+            ):
+                yield gen_chunk
             return
 
         registry = self._get_registry()
@@ -480,18 +548,11 @@ class RoutedChatModel(BaseChatModel):
             target, concrete, attempt_timeout = selected
             model = self._prepare_concrete_model(concrete)
             emitted_output = False
-            stream_iter: Optional[AsyncIterator[Any]] = None
             try:
                 async with asyncio.timeout(attempt_timeout):
-                    stream_iter = model.astream(
-                        messages, config=child_config, stop=stop, **kwargs
-                    )
-                    async for raw_chunk in stream_iter:
-                        gen_chunk = (
-                            raw_chunk
-                            if isinstance(raw_chunk, ChatGenerationChunk)
-                            else ChatGenerationChunk(message=raw_chunk)
-                        )
+                    async for gen_chunk in _stream_concrete_chunks(
+                        model, messages, child_config, stop, kwargs
+                    ):
                         if _chunk_has_meaningful_output(gen_chunk):
                             emitted_output = True
                         yield gen_chunk
@@ -516,9 +577,5 @@ class RoutedChatModel(BaseChatModel):
                     target, exc, context_label="LLM stream pre-output failure"
                 ):
                     raise
-            finally:
-                if stream_iter is not None and hasattr(stream_iter, "aclose"):
-                    with contextlib.suppress(Exception):
-                        await stream_iter.aclose()
 
         session.raise_exhausted()
