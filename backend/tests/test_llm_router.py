@@ -45,8 +45,12 @@ if str(SERVER_DIR) not in sys.path:
 os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 
 import agent  # noqa: E402
+import database  # noqa: E402
 import main  # noqa: E402
 import memory_tools  # noqa: E402
+from sqlalchemy import create_engine  # noqa: E402
+from sqlalchemy.orm import sessionmaker  # noqa: E402
+from sqlalchemy.pool import StaticPool  # noqa: E402
 from llm_router import (  # noqa: E402
     ErrorCategory,
     KeyConfig,
@@ -1562,6 +1566,10 @@ class TestAmicaIntegrationAndSecurity(_CleanEnvMixin, unittest.TestCase):
 
     def tearDown(self) -> None:
         main.app.dependency_overrides.clear()
+        try:
+            main.clear_llm_router_preferences()
+        except Exception:
+            pass
         self._restore_router_env()
 
     def test_legacy_mode_preserves_chat_google_generative_ai(self) -> None:
@@ -1709,6 +1717,10 @@ class TestPhase2RuntimeManagement(_CleanEnvMixin, unittest.TestCase):
 
     def tearDown(self) -> None:
         main.app.dependency_overrides.clear()
+        try:
+            main.clear_llm_router_preferences()
+        except Exception:
+            pass
         self._restore_router_env()
 
     def test_add_and_delete_runtime_keys_and_legacy_transition(self) -> None:
@@ -1833,4 +1845,77 @@ class TestPhase2RuntimeManagement(_CleanEnvMixin, unittest.TestCase):
             self.assertEqual(ok_reload.status_code, 200)
             self.assertTrue(ok_reload.json()["reloaded"])
             self.assertEqual(ok_reload.json()["status"]["strategy"], "priority")
+
+    def test_persisted_model_order_and_strategy_survive_restart(self) -> None:
+        test_engine = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        TestSession = sessionmaker(bind=test_engine, autocommit=False, autoflush=False)
+        orig_engine = database.engine
+        orig_session_local = database.SessionLocal
+        database.engine = test_engine
+        database.SessionLocal = TestSession
+        database.Base.metadata.create_all(bind=test_engine)
+
+        try:
+            os.environ["GOOGLE_API_KEYS"] = "AIzaPersistKey1"
+            os.environ["OPENAI_API_KEYS"] = "sk-PersistOpenAIKey1"
+            os.environ["LLM_CHAT_MODELS"] = "google:gemini-2.5-flash,openai:gpt-4o-mini"
+            os.environ["LLM_MEMORY_MODELS"] = "google:gemini-2.5-flash-lite,openai:gpt-4o-mini"
+            main.app.dependency_overrides[main.get_current_user_id] = lambda: "alice"
+
+            with TestClient(main.app) as client:
+                chat_resp = client.put(
+                    "/llm/models/order",
+                    json={
+                        "pool": "chat",
+                        "ordered_ids": ["openai-gpt-4o-mini", "google-gemini-2.5-flash"],
+                        "strategy": "round_robin",
+                    },
+                )
+                self.assertEqual(chat_resp.status_code, 200)
+                mem_resp = client.put(
+                    "/llm/models/order",
+                    json={
+                        "pool": "memory",
+                        "ordered_ids": ["openai-gpt-4o-mini", "google-gemini-2.5-flash-lite"],
+                    },
+                )
+                self.assertEqual(mem_resp.status_code, 200)
+
+            # Simulate process restart with a fresh singleton registry and an added model in env
+            reset_router_registry()
+            os.environ["LLM_CHAT_MODELS"] = (
+                "google:gemini-2.5-flash,openai:gpt-4o-mini,google:gemini-2.5-pro"
+            )
+            with TestClient(main.app) as client:
+                status_resp = client.get("/llm/status")
+                self.assertEqual(status_resp.status_code, 200)
+                snap = status_resp.json()
+                self.assertEqual(snap["strategy"], "round_robin")
+                self.assertEqual(
+                    [m["id"] for m in snap["pools"]["chat"]],
+                    ["openai-gpt-4o-mini", "google-gemini-2.5-flash", "google-gemini-2.5-pro"],
+                )
+                self.assertEqual(
+                    [m["id"] for m in snap["pools"]["memory"]],
+                    ["openai-gpt-4o-mini", "google-gemini-2.5-flash-lite"],
+                )
+
+                # Explicit config reload clears persisted overrides
+                reload_resp = client.post("/llm/reload")
+                self.assertEqual(reload_resp.status_code, 200)
+                reloaded_snap = reload_resp.json()["status"]
+                self.assertEqual(reloaded_snap["strategy"], "priority")
+                self.assertEqual(
+                    [m["id"] for m in reloaded_snap["pools"]["chat"]],
+                    ["google-gemini-2.5-flash", "openai-gpt-4o-mini", "google-gemini-2.5-pro"],
+                )
+        finally:
+            database.Base.metadata.drop_all(bind=test_engine)
+            test_engine.dispose()
+            database.engine = orig_engine
+            database.SessionLocal = orig_session_local
 

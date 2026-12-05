@@ -251,6 +251,16 @@ class UserMemory(Base):
         )
 
 
+class LLMRouterPreference(Base):
+    """Persisted LLM router pool ordering and routing strategy preferences."""
+
+    __tablename__ = "llm_router_preferences"
+
+    key = Column(String(120), primary_key=True)
+    value_json = Column(Text, nullable=False)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
 # ---------------------------------------------------------------------------
 # Database Initialization & Session Context
 # ---------------------------------------------------------------------------
@@ -1590,3 +1600,71 @@ def get_memory_summary(user_id: str = "default_user", max_chars: int = 1500) -> 
             break
 
     return _render_memory_groups(grouped)
+
+
+# ---------------------------------------------------------------------------
+# LLM Router Preferences Persistence
+# ---------------------------------------------------------------------------
+def save_llm_router_preferences(
+    *,
+    pool_orders: Optional[dict[str, list[str]]] = None,
+    strategy: Optional[str] = None,
+) -> None:
+    """Persist LLM pool ordering and/or routing strategy to the database."""
+    entries: dict[str, str] = {}
+    for pool_name, ordered_ids in (pool_orders or {}).items():
+        if pool_name in ("chat", "memory") and isinstance(ordered_ids, list):
+            entries[f"pool_order:{pool_name}"] = json.dumps(
+                [str(item) for item in ordered_ids]
+            )
+    if strategy in ("priority", "round_robin"):
+        entries["strategy"] = json.dumps(strategy)
+
+    if not entries:
+        return
+
+    with get_db_session() as session:
+        now = utcnow()
+        for pref_key, value_json in entries.items():
+            record = session.get(LLMRouterPreference, pref_key)
+            if record is None:
+                session.add(
+                    LLMRouterPreference(
+                        key=pref_key,
+                        value_json=value_json,
+                        updated_at=now,
+                    )
+                )
+            else:
+                record.value_json = value_json
+                record.updated_at = now
+
+
+def load_llm_router_preferences() -> dict[str, object]:
+    """Load persisted LLM pool ordering and routing strategy from the database."""
+    pool_orders: dict[str, list[str]] = {}
+    strategy: Optional[str] = None
+
+    with get_db_session() as session:
+        rows = session.query(LLMRouterPreference).all()
+        for row in rows:
+            try:
+                parsed = json.loads(row.value_json)
+            except Exception:
+                continue
+            if row.key.startswith("pool_order:"):
+                pool_name = row.key.split(":", 1)[1]
+                if pool_name in ("chat", "memory") and isinstance(parsed, list):
+                    pool_orders[pool_name] = [
+                        str(item) for item in parsed if isinstance(item, str)
+                    ]
+            elif row.key == "strategy" and parsed in ("priority", "round_robin"):
+                strategy = str(parsed)
+
+    return {"pool_orders": pool_orders, "strategy": strategy}
+
+
+def clear_llm_router_preferences() -> None:
+    """Delete all persisted LLM router preferences."""
+    with get_db_session() as session:
+        session.query(LLMRouterPreference).delete()
