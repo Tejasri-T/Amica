@@ -740,6 +740,8 @@ def create_task_record(
     """
     parsed_date = parse_due_date(due_date)
     parsed_time = parse_due_time(due_time)
+    if parsed_time is not None and parsed_date is None:
+        raise ValueError("due_time requires due_date (YYYY-MM-DD).")
     task_priority = parse_priority(priority)
     norm_recurrence = validate_recurrence(recurrence)
     duration = max(1, int(duration_minutes))
@@ -781,6 +783,67 @@ def create_task_record(
         return _serialize_task_with_deps(session, new_task), overlap_info
 
 
+def _build_task_query(
+    session: Session,
+    *,
+    status: Optional[str] = None,
+    priority: Optional[str] = None,
+    due_date: Optional[str] = None,
+    upcoming_days: Optional[int] = None,
+    exclude_completed: bool = False,
+    scheduled_only: bool = False,
+    order_by_created_desc: bool = False,
+):
+    """Build a filtered, ordered Task SQLAlchemy query."""
+    query = session.query(Task)
+
+    if exclude_completed:
+        query = query.filter(Task.status != TaskStatus.completed)
+
+    if scheduled_only:
+        query = query.filter(Task.due_date.isnot(None))
+
+    if status:
+        try:
+            query = query.filter(Task.status == TaskStatus(status.lower()))
+        except ValueError:
+            pass
+
+    if priority:
+        try:
+            query = query.filter(Task.priority == TaskPriority(priority.lower()))
+        except ValueError:
+            pass
+
+    if due_date:
+        query = query.filter(Task.due_date == parse_due_date(due_date))
+
+    if upcoming_days is not None:
+        today = date.today()
+        end_date = today + timedelta(days=upcoming_days)
+        query = query.filter(and_(Task.due_date >= today, Task.due_date <= end_date))
+
+    if order_by_created_desc:
+        query = query.order_by(Task.created_at.desc())
+    else:
+        query = query.order_by(
+            Task.due_date.asc().nullslast(),
+            Task.due_time.asc().nullslast(),
+        )
+    return query
+
+
+def _serialize_task_list(session: Session, tasks: list[Task]) -> list[dict]:
+    """Serialize Task rows with their depends_on_ids in a single batch query."""
+    dep_map = _get_task_dependencies_map(session, [t.id for t in tasks])
+    results: list[dict] = []
+    for t in tasks:
+        d = t.to_dict()
+        d["depends_on_ids"] = dep_map.get(t.id, [])
+        results.append(d)
+    return results
+
+
 def list_task_records(
     status: Optional[str] = None,
     priority: Optional[str] = None,
@@ -792,50 +855,46 @@ def list_task_records(
 ) -> list[dict]:
     """Query tasks with optional filters and return serialized task dicts."""
     with get_db_session() as session:
-        query = session.query(Task)
+        query = _build_task_query(
+            session,
+            status=status,
+            priority=priority,
+            due_date=due_date,
+            upcoming_days=upcoming_days,
+            exclude_completed=exclude_completed,
+            scheduled_only=scheduled_only,
+            order_by_created_desc=order_by_created_desc,
+        )
+        return _serialize_task_list(session, query.all())
 
-        if exclude_completed:
-            query = query.filter(Task.status != TaskStatus.completed)
 
-        if scheduled_only:
-            query = query.filter(Task.due_date.isnot(None))
-
-        if status:
-            try:
-                query = query.filter(Task.status == TaskStatus(status.lower()))
-            except ValueError:
-                pass
-
-        if priority:
-            try:
-                query = query.filter(Task.priority == TaskPriority(priority.lower()))
-            except ValueError:
-                pass
-
-        if due_date:
-            query = query.filter(Task.due_date == parse_due_date(due_date))
-
-        if upcoming_days is not None:
-            today = date.today()
-            end_date = today + timedelta(days=upcoming_days)
-            query = query.filter(and_(Task.due_date >= today, Task.due_date <= end_date))
-
-        if order_by_created_desc:
-            query = query.order_by(Task.created_at.desc())
-        else:
-            query = query.order_by(
-                Task.due_date.asc().nullslast(),
-                Task.due_time.asc().nullslast(),
-            )
-
-        tasks = query.all()
-        dep_map = _get_task_dependencies_map(session, [t.id for t in tasks])
-        results: list[dict] = []
-        for t in tasks:
-            d = t.to_dict()
-            d["depends_on_ids"] = dep_map.get(t.id, [])
-            results.append(d)
-        return results
+def query_task_records(
+    status: Optional[str] = None,
+    priority: Optional[str] = None,
+    due_date: Optional[str] = None,
+    upcoming_days: Optional[int] = None,
+    exclude_completed: bool = False,
+    scheduled_only: bool = False,
+    order_by_created_desc: bool = False,
+    limit: int = 50,
+) -> tuple[list[dict], int, bool]:
+    """Query tasks with bounded pagination, returning (tasks, total, truncated)."""
+    clamped_limit = max(1, min(200, int(limit)))
+    with get_db_session() as session:
+        query = _build_task_query(
+            session,
+            status=status,
+            priority=priority,
+            due_date=due_date,
+            upcoming_days=upcoming_days,
+            exclude_completed=exclude_completed,
+            scheduled_only=scheduled_only,
+            order_by_created_desc=order_by_created_desc,
+        )
+        total = query.count()
+        tasks = query.limit(clamped_limit).all()
+        serialized = _serialize_task_list(session, tasks)
+        return serialized, total, total > len(serialized)
 
 
 def update_task_record(
@@ -880,6 +939,8 @@ def update_task_record(
 
         candidate_date = parsed_date if due_date is not None else task.due_date
         candidate_time = parsed_time if due_time is not None else task.due_time
+        if candidate_time is not None and candidate_date is None:
+            raise ValueError("due_time requires a due_date on the task.")
         candidate_duration = (
             max(1, int(duration_minutes))
             if duration_minutes is not None

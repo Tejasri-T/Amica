@@ -242,6 +242,45 @@ class TestSetExecutionPlanCommand(unittest.TestCase):
         self.assertEqual(state_out["plan_steps"], steps)
         self.assertEqual([s["id"] for s in state_out["plan_steps"]], ["step_1", "step_2"])
 
+    def test_set_execution_plan_supports_extended_statuses_and_preserves_finished(self) -> None:
+        initial_steps = [
+            {"id": "step_1", "description": "Check calendar", "status": "completed"},
+            {"id": "step_2", "description": "Confirm reschedule", "status": "blocked"},
+            {"id": "step_3", "description": "Optional meal check", "status": "skipped"},
+            {"id": "step_4", "description": "Retry sync", "status": "failed"},
+        ]
+        cmd_ok = skills.set_execution_plan.func(
+            steps=initial_steps,
+            tool_call_id="call_ext_ok",
+            state={"plan_steps": []},
+        )
+        self.assertEqual(cmd_ok.update["workflow_mode"], "planned")
+        self.assertEqual(cmd_ok.update["plan_steps"], initial_steps)
+
+        # Attempting to reset a completed step to pending must be rejected
+        cmd_reset = skills.set_execution_plan.func(
+            steps=[
+                {"id": "step_1", "description": "Check calendar", "status": "pending"},
+                {"id": "step_3", "description": "Optional meal check", "status": "skipped"},
+            ],
+            tool_call_id="call_ext_reset",
+            state={"plan_steps": initial_steps},
+        )
+        self.assertNotIn("plan_steps", cmd_reset.update)
+        self.assertIn("already 'completed'", cmd_reset.update["messages"][0].content)
+
+        # Attempting to drop a skipped step when replanning must be rejected
+        cmd_drop = skills.set_execution_plan.func(
+            steps=[
+                {"id": "step_1", "description": "Check calendar", "status": "completed"},
+                {"id": "step_2", "description": "Confirm reschedule", "status": "pending"},
+            ],
+            tool_call_id="call_ext_drop",
+            state={"plan_steps": initial_steps},
+        )
+        self.assertNotIn("plan_steps", cmd_drop.update)
+        self.assertIn("must be preserved", cmd_drop.update["messages"][0].content)
+
     def test_set_execution_plan_rejects_invalid_steps_gracefully(self) -> None:
         invalid_cases = [
             [],
@@ -287,10 +326,14 @@ class TestValidateMealIngredients(PhaseC2TestBase):
                 "user_id": "user_1",
             }
         )
-        self.assertFalse(unsafe["safe"])
+        self.assertEqual(unsafe["status"], "unsafe")
         self.assertEqual(unsafe["meal"], "Pad Thai")
+        self.assertEqual(unsafe["restrictions_checked"], 1)
         self.assertTrue(
-            any("peanut" in item.lower() for item in unsafe["matched_allergens"])
+            any("peanut" in item["restriction"].lower() for item in unsafe["conflicts"])
+        )
+        self.assertTrue(
+            any("peanut sauce" == item["ingredient"].lower() for item in unsafe["conflicts"])
         )
 
         safe = skills.validate_meal_ingredients.invoke(
@@ -302,10 +345,15 @@ class TestValidateMealIngredients(PhaseC2TestBase):
         )
         self.assertEqual(
             safe,
-            {"safe": True, "matched_allergens": [], "meal": "Vegetable Stir Fry"},
+            {
+                "status": "no_conflicts_found",
+                "conflicts": [],
+                "restrictions_checked": 1,
+                "meal": "Vegetable Stir Fry",
+            },
         )
 
-        # User scoping: another user without peanut allergy passes
+        # User scoping: another user with no stored restrictions returns no_restrictions_on_file
         other_user_res = skills.validate_meal_ingredients.invoke(
             {
                 "meal": "Pad Thai",
@@ -313,8 +361,31 @@ class TestValidateMealIngredients(PhaseC2TestBase):
                 "user_id": "user_2",
             }
         )
-        self.assertTrue(other_user_res["safe"])
-        self.assertEqual(other_user_res["matched_allergens"], [])
+        self.assertEqual(
+            other_user_res,
+            {
+                "status": "no_restrictions_on_file",
+                "conflicts": [],
+                "restrictions_checked": 0,
+                "meal": "Pad Thai",
+            },
+        )
+
+        # Session-stated additional_restrictions apply even when not yet saved to DB
+        session_unsafe = skills.validate_meal_ingredients.invoke(
+            {
+                "meal": "Pad Thai",
+                "ingredients": ["rice noodles", "peanuts"],
+                "additional_restrictions": ["peanuts"],
+                "user_id": "user_2",
+            }
+        )
+        self.assertEqual(session_unsafe["status"], "unsafe")
+        self.assertEqual(session_unsafe["restrictions_checked"], 1)
+        self.assertEqual(
+            session_unsafe["conflicts"],
+            [{"ingredient": "peanuts", "restriction": "peanuts"}],
+        )
 
     def test_synonym_and_false_positive_boundaries(self) -> None:
         database.upsert_memory(
@@ -340,8 +411,11 @@ class TestValidateMealIngredients(PhaseC2TestBase):
                 "user_id": "user_dairy",
             }
         )
-        self.assertFalse(almond_res["safe"])
-        self.assertEqual(almond_res["matched_allergens"], ["tree nuts"])
+        self.assertEqual(almond_res["status"], "unsafe")
+        self.assertEqual(
+            almond_res["conflicts"],
+            [{"ingredient": "almond milk", "restriction": "tree nuts"}],
+        )
 
         # Plant-based oat milk is safe for dairy + tree nut allergy
         oat_res = skills.validate_meal_ingredients.invoke(
@@ -351,7 +425,7 @@ class TestValidateMealIngredients(PhaseC2TestBase):
                 "user_id": "user_dairy",
             }
         )
-        self.assertTrue(oat_res["safe"])
+        self.assertEqual(oat_res["status"], "no_conflicts_found")
 
         # Whole milk triggers dairy
         milk_res = skills.validate_meal_ingredients.invoke(
@@ -361,8 +435,8 @@ class TestValidateMealIngredients(PhaseC2TestBase):
                 "user_id": "user_dairy",
             }
         )
-        self.assertFalse(milk_res["safe"])
-        self.assertIn("dairy", milk_res["matched_allergens"])
+        self.assertEqual(milk_res["status"], "unsafe")
+        self.assertIn("dairy", [c["restriction"] for c in milk_res["conflicts"]])
 
         # Eggplant must not false-positive as egg
         eggplant_res = skills.validate_meal_ingredients.invoke(
@@ -372,7 +446,7 @@ class TestValidateMealIngredients(PhaseC2TestBase):
                 "user_id": "user_egg",
             }
         )
-        self.assertTrue(eggplant_res["safe"])
+        self.assertEqual(eggplant_res["status"], "no_conflicts_found")
 
 
 class TestHelpersAndWeatherFallback(unittest.TestCase):

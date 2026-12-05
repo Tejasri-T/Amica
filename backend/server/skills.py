@@ -181,18 +181,23 @@ def _ingredient_matches_term(ingredient_norm: str, term: str) -> bool:
 def validate_meal_ingredients(
     meal: str,
     ingredients: list[str],
+    additional_restrictions: Optional[list[str]] = None,
     user_id: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Check structured meal ingredients against the user's stored allergy records.
+    """Validate a meal's full ingredient list against the user's stored allergy/intolerance memories (and any restrictions stated in this conversation) BEFORE recommending it.
 
-    Always invoke this guardrail before recommending a meal when the user has
-    stored allergies or dietary restrictions. Note: this check is an automated
-    guardrail, not a medical guarantee.
+    Include every component ingredient (base items, sauces, dressings, oils, cheeses, nuts, and garnishes) so hidden allergens are caught. This is an automated guardrail only, not a medical guarantee.
+
+    Returns:
+        status: 'unsafe' (see `conflicts` for the ingredient and the restriction it violates), 'no_conflicts_found', or 'no_restrictions_on_file'. 'no_restrictions_on_file' means nothing was stored to check against; it is NOT confirmation that the meal is safe.
+        conflicts: List of {ingredient, restriction} entries (empty unless unsafe).
+        restrictions_checked: Number of restrictions the ingredients were checked against.
 
     Args:
-        meal: Name of the meal or recipe being checked.
-        ingredients: Structured list of ingredient names in the meal.
-        user_id: Optional user ID scope (defaults to the active request's user_id).
+        meal: Name of the meal or recipe being validated.
+        ingredients: Complete list of individual ingredient names in the dish (not composite sauce names alone).
+        additional_restrictions: Optional list of allergies or intolerances the user stated in this conversation that are not yet saved (e.g., ['peanuts']).
+        user_id: Optional user ID scope (leave omitted to use the active user).
     """
     resolved_user_id = (user_id or get_scoped_user_id()).strip() or "default_user"
     memories = list_memories(limit=500, user_id=resolved_user_id)
@@ -202,15 +207,34 @@ def validate_meal_ingredients(
     for mem in memories:
         for term in _extract_allergens_from_memory(mem):
             stem = _singularize_term(term)
-            if stem not in seen_stems:
+            if stem and stem not in seen_stems:
                 seen_stems.add(stem)
                 allergen_terms.append(term)
 
-    matched_allergens: list[str] = []
-    matched_stems: set[str] = set()
+    for raw_restriction in additional_restrictions or []:
+        cleaned = _clean_allergen_fragment(str(raw_restriction or ""))
+        if not cleaned or _NO_ALLERGY_RE.match(cleaned):
+            continue
+        stem = _singularize_term(cleaned)
+        if stem and stem not in seen_stems:
+            seen_stems.add(stem)
+            allergen_terms.append(cleaned)
+
+    restrictions_checked = len(allergen_terms)
+    if restrictions_checked == 0:
+        return {
+            "status": "no_restrictions_on_file",
+            "conflicts": [],
+            "restrictions_checked": 0,
+            "meal": meal,
+        }
+
+    conflicts: list[dict[str, str]] = []
+    seen_conflicts: set[tuple[str, str]] = set()
 
     for raw_ing in ingredients or []:
-        ing_norm = re.sub(r"[^a-z0-9\s-]", " ", str(raw_ing or "").lower())
+        ing_label = str(raw_ing or "").strip()
+        ing_norm = re.sub(r"[^a-z0-9\s-]", " ", ing_label.lower())
         ing_norm = re.sub(r"\s+", " ", ing_norm).strip()
         if not ing_norm:
             continue
@@ -222,23 +246,30 @@ def validate_meal_ingredients(
                 terms_to_check.extend(_ALLERGEN_SYNONYMS[allergen_stem])
 
             if any(_ingredient_matches_term(ing_norm, candidate) for candidate in terms_to_check):
-                if allergen_stem not in matched_stems:
-                    matched_stems.add(allergen_stem)
-                    matched_allergens.append(allergen)
+                pair = (ing_norm, allergen_stem)
+                if pair not in seen_conflicts:
+                    seen_conflicts.add(pair)
+                    conflicts.append(
+                        {
+                            "ingredient": ing_label,
+                            "restriction": allergen,
+                        }
+                    )
 
+    status = "unsafe" if conflicts else "no_conflicts_found"
     return {
-        "safe": len(matched_allergens) == 0,
-        "matched_allergens": matched_allergens,
+        "status": status,
+        "conflicts": conflicts,
+        "restrictions_checked": restrictions_checked,
         "meal": meal,
     }
 
 
 @tool
 def get_weather(location: str) -> dict[str, Any]:
-    """Look up current weather for a city using Open-Meteo (optional, zero hard dependency).
+    """Fetch current weather (temperature, feels-like, precipitation, wind) for a city via Open-Meteo.
 
-    Falls back cleanly with available=False if offline or the lookup fails so outfit
-    guidance can still proceed with user-provided weather or general seasonal advice.
+    Returns `available=False` if offline or the city is unresolved; when unavailable, proceed with user-provided weather or adaptable layered clothing advice rather than failing.
 
     Args:
         location: City or place name (e.g., 'Bengaluru', 'London').
@@ -309,14 +340,11 @@ SKILL_REGISTRY: dict[str, Skill] = {
         name="tasks",
         description="Task CRUD, scheduling conflict checking, dependencies, and anchored recurrence.",
         instructions=(
-            "TASK MANAGEMENT RULES:\n"
-            "- Use add_task, get_tasks, update_task, complete_task, delete_task, and check_conflicts.\n"
-            "- Parse natural dates/times relative to local time into YYYY-MM-DD and 24-hour HH:MM.\n"
-            "- Respect task dependencies: never introduce circular dependencies; if prerequisite tasks "
-            "are incomplete, ask user confirmation before completing with force=True.\n"
-            "- Support recurrence ('none', 'daily', 'weekly', 'monthly') and never claim a task write "
-            "succeeded unless the tool call succeeded.\n"
-            "- Report any scheduling overlap warnings clearly and suggest free slots when needed."
+            "TASK MANAGEMENT DETAILS:\n"
+            "- Dependencies: Link prerequisites only via `depends_on_ids` with valid existing task UUIDs (look them up with `get_tasks`; never guess a UUID), and never create circular chains. If `complete_task` returns a blocked notice, tell the user which prerequisites are still open and ask whether to complete the task anyway; retry with `force=True` only after they explicitly say yes.\n"
+            "- Recurring tasks: Completing a 'daily', 'weekly', or 'monthly' task automatically schedules the next occurrence. Mention that in your summary and do not create the next occurrence yourself.\n"
+            "- Overlaps: When `add_task` or `update_task` returns an overlap warning, name the conflicting task(s) and offer conflict-free alternative slots. Keep the user's requested slot unless they ask to move it.\n"
+            "- Large lists: `get_tasks` can be truncated. If the result says `truncated`, narrow the filters or tell the user you are showing a partial list."
         ),
         tools=list(task_tools),
         requires_context=[],
@@ -326,14 +354,11 @@ SKILL_REGISTRY: dict[str, Skill] = {
         name="memory",
         description="Personal fact recall, explicit saving, and deletion respecting Phase B privacy rules.",
         instructions=(
-            "MEMORY & PRIVACY RULES:\n"
-            "- Personalize naturally using known user context without awkwardly repeating it back.\n"
-            "- Use save_memory only for durable, explicit first-person user facts/preferences; reuse "
-            "existing keys when updating a fact so memories stay deduplicated.\n"
-            "- Never store third-party facts or tentative/hypothetical plans.\n"
-            "- Sensitive health rule: ask for explicit user confirmation before saving health, "
-            "medical, or allergy facts unless the user directly instructed you to remember them.\n"
-            "- Use recall_memories for deeper searches and forget_memory when asked to remove a fact."
+            "MEMORY & PRIVACY DETAILS:\n"
+            "- Search when updating or uncertain: Call `recall_memories` before `save_memory` when an existing preference might be updated, the relevant key is unknown, or a conflict is possible (skip retrieval for clearly new, unambiguous facts).\n"
+            "- Key hygiene: Use concise domain-prefixed `snake_case` keys (e.g., `diet_allergy_peanuts`, `routine_wake_time`, `style_favorite_color`) and overwrite existing keys on updates instead of creating duplicates.\n"
+            "- Empty results: An empty `recall_memories` result means nothing is stored, never that the user has no allergies, conditions, or restrictions.\n"
+            "- Scope and gates: Follow the health gate and sensitive-attribute rules in the main instructions. Save only durable, explicit first-person facts; never third-party details or tentative plans. Use `forget_memory` when asked to remove a fact."
         ),
         tools=list(memory_tools),
         requires_context=[],
@@ -344,10 +369,8 @@ SKILL_REGISTRY: dict[str, Skill] = {
         description="Outfit and daily decision guidance using wardrobe/style preferences, occasion, and weather.",
         instructions=(
             "LIFESTYLE & OUTFIT GUIDANCE:\n"
-            "- Tailor outfit and daily style suggestions using stored wardrobe items, fit/color "
-            "preferences, the planned occasion, and weather conditions.\n"
-            "- Use weather provided by the user or call get_weather if a city is known; if weather "
-            "lookup is unavailable, proceed gracefully without failing.\n"
+            "- Use relevant available context when it materially improves the recommendation. Retrieve additional wardrobe or preference memories, or call `get_weather(location)`, only when needed to answer accurately (skip unnecessary lookups for simple styling questions).\n"
+            "- Never fabricate temperatures or forecasts. If weather lookup is unavailable and conditions are unknown, give adaptable layered guidance and briefly ask for local weather.\n"
             "- Keep recommendations practical, comfortable for the day's schedule, and cohesive."
         ),
         tools=[get_weather],
@@ -359,13 +382,15 @@ SKILL_REGISTRY: dict[str, Skill] = {
         description="Personalized meal planning grounded in allergies, dietary restrictions, fitness goals, prep time, and available ingredients.",
         instructions=(
             "NUTRITION & MEAL PLANNING:\n"
-            "- Ground meal ideas in stored allergies, dietary restrictions, fitness goals, available "
-            "prep time, and ingredients on hand.\n"
-            "- Always call validate_meal_ingredients with the meal name and structured ingredient list "
-            "before recommending a meal when allergies or dietary restrictions may apply.\n"
-            "- If any allergen matches, do not recommend that dish; suggest safe alternatives instead.\n"
-            "- Disclaimer: include a brief note that automated allergen checks are a guardrail, not a "
-            "medical guarantee, and users should verify ingredient labels and cross-contact risks."
+            "1. Know the restrictions first: Review `Known User Context`, and call `recall_memories` for `category=\"health\"` and `category=\"nutrition\"` if stored details might be truncated, so no allergy or intolerance is missed.\n"
+            "2. Nothing on file: If no allergies or intolerances are stored, say so plainly (e.g., \"I don't have any food allergies or intolerances saved for you\") and ask once whether there is anything to avoid before your first specific meal recommendation in the conversation. Do not repeat the question later in the same conversation. If the user says there is nothing, proceed normally.\n"
+            "3. Stated now: If the user mentions an allergy or intolerance in this conversation, apply it immediately (pass it in `additional_restrictions` even if it is not saved) and offer to save it. The health gate in the main instructions applies: ask before saving unless they told you to remember it.\n"
+            "4. Validate: For allergies and ingredient-level intolerances (stored or stated), call `validate_meal_ingredients(meal=..., ingredients=[...], additional_restrictions=[...])` BEFORE recommending a specific meal. Break composite dishes down into every underlying ingredient (sauces, dressings, oils, dairy, nuts, garnishes; e.g., pesto includes pine nuts and parmesan). For general dietary preferences (e.g., vegetarian, low-sugar), enforce the restriction directly without a validation call.\n"
+            "5. Read the result:\n"
+            "   - `status=\"unsafe\"`: do NOT recommend that dish. Pivot to safe alternatives and validate them too.\n"
+            "   - `status=\"no_conflicts_found\"`: the dish may be recommended.\n"
+            "   - `status=\"no_restrictions_on_file\"`: nothing was checked. Handle it as in step 2 instead of presenting the dish as verified; if the user has confirmed they have no restrictions, proceed normally.\n"
+            "6. Grounding & disclaimer: Tailor suggestions to fitness goals, prep time, and available ingredients. Always include a brief note that automated allergen checks are a guardrail, not a medical guarantee, and that the user should verify ingredient labels and cross-contact risks."
         ),
         tools=[validate_meal_ingredients],
         requires_context=["allergies", "dietary_preferences"],
@@ -376,12 +401,10 @@ SKILL_REGISTRY: dict[str, Skill] = {
         description="Holistic daily and weekly organization balancing deadlines, priorities, energy routines, and overloaded days.",
         instructions=(
             "HOLISTIC DAILY & WEEKLY PLANNING:\n"
-            "- Organize the user's day or week around hard deadlines, priorities, task dependencies, "
-            "personal energy/routine preferences, and avoiding overloaded days.\n"
-            "- For multi-step scheduling or cross-domain planning requests, call set_execution_plan "
-            "with stable step IDs so progress is tracked cleanly.\n"
-            "- Safety rule: always propose rescheduling changes and ask for user confirmation before "
-            "moving, rescheduling, or overwriting existing appointments or tasks."
+            "1. Audit before proposing: Inspect open tasks (`get_tasks`), overdue items, task dependencies (`depends_on_ids`), daily workload, and energy/routine preferences in memory.\n"
+            "2. Distinguish hard vs. soft constraints: Protect hard constraints (fixed meetings, hard deadlines, prerequisite order) first, then optimize around soft preferences (preferred study hours, breaks, workload balance). Flag overloaded days rather than cramming extra blocks.\n"
+            "3. Track multi-step plans: For multi-step or cross-domain planning requests, call `set_execution_plan` with stable step IDs and update statuses at logical checkpoints after observing confirmed tool success. Use `blocked` for steps waiting on the user's decision.\n"
+            "4. Authorization: Follow the confirmation gates in the main instructions. Execute explicitly requested changes for unambiguous targets directly; present proposed adjustments and get confirmation before agent-initiated changes to existing appointments or tasks; never overwrite unrelated existing records."
         ),
         tools=[],
         requires_context=[],
@@ -399,13 +422,12 @@ def activate_skill(
     state: Annotated[dict, InjectedState],
     tool_call_id: Annotated[str, InjectedToolCallId],
 ) -> Command:
-    """Activate one or more on-demand domain skills for the current turn.
+    """Activate one or more domain skills for the current turn so their specialized instructions and tools are loaded. Idempotent if already active.
 
-    Available on-demand skills: 'lifestyle', 'nutrition', 'planner' (plus core
-    skills 'tasks', 'memory'). Activating an already-active skill is idempotent.
+    Use: 'lifestyle' (outfits/wardrobe/weather), 'nutrition' (meals/recipes/allergies), 'planner' (daily/weekly schedule balancing & conflict resolution), plus core 'tasks' / 'memory'.
 
     Args:
-        skill_names: List of skill names to activate (e.g., ['planner', 'nutrition']).
+        skill_names: One or more skill names to enable (e.g., ['nutrition', 'planner']).
     """
     existing = list((state or {}).get("active_skills") or [])
 
@@ -470,21 +492,28 @@ def activate_skill(
 def set_execution_plan(
     steps: list[dict[str, Any]],
     tool_call_id: Annotated[str, InjectedToolCallId],
+    state: Annotated[Optional[dict], InjectedState] = None,
 ) -> Command:
-    """Switch workflow_mode to 'planned' and store structured execution steps.
+    """Switch `workflow_mode` to 'planned' and store ordered execution steps for multi-step or cross-domain requests (do not call for simple single-step queries).
 
-    Use this for multi-step or cross-domain requests. Each step must contain:
-      {"id": "<stable_id>", "description": "<action>", "status": "pending" | "completed"}
+    Keep each step's `id` stable across updates. Steps already 'completed' or 'skipped' keep their status and cannot be reset to 'pending'. Mark a step 'completed' only after observing confirmed tool success.
+
+    Statuses:
+        'pending': not started.
+        'completed': tool success confirmed.
+        'blocked': waiting on the user's answer or confirmation (return to 'pending' once they respond).
+        'failed': the tool still failed after the allowed retry.
+        'skipped': no longer needed (e.g., the user declined it).
 
     Args:
-        steps: Ordered list of step dicts with id, description, and status.
+        steps: Non-empty ordered list of dicts: {"id": "<stable_id>", "description": "<action>", "status": "pending" | "completed" | "blocked" | "failed" | "skipped"}.
     """
-    if not isinstance(steps, list) or not steps:
+    def _invalid(msg: str) -> Command:
         return Command(
             update={
                 "messages": [
                     ToolMessage(
-                        content="✗ Invalid execution plan: 'steps' must be a non-empty list.",
+                        content=f"✗ Invalid execution plan: {msg}",
                         tool_call_id=tool_call_id,
                         name="set_execution_plan",
                     )
@@ -492,81 +521,49 @@ def set_execution_plan(
             }
         )
 
+    if not isinstance(steps, list) or not steps:
+        return _invalid("'steps' must be a non-empty list.")
+
+    existing_finished: dict[str, str] = {}
+    for prev_step in (state or {}).get("plan_steps") or []:
+        if isinstance(prev_step, dict):
+            prev_id = str(prev_step.get("id") or "").strip()
+            prev_status = str(prev_step.get("status") or "").strip()
+            if prev_id and prev_status in ("completed", "skipped"):
+                existing_finished[prev_id] = prev_status
+
     normalized_steps: list[dict[str, str]] = []
     seen_ids: set[str] = set()
-    allowed_statuses: tuple[Literal["pending", "completed"], ...] = ("pending", "completed")
+    allowed_statuses: tuple[
+        Literal["pending", "completed", "blocked", "failed", "skipped"], ...
+    ] = ("pending", "completed", "blocked", "failed", "skipped")
 
     for idx, step in enumerate(steps):
         if not isinstance(step, dict):
-            return Command(
-                update={
-                    "messages": [
-                        ToolMessage(
-                            content=f"✗ Invalid execution plan: step at index {idx} must be a dict.",
-                            tool_call_id=tool_call_id,
-                            name="set_execution_plan",
-                        )
-                    ]
-                }
-            )
+            return _invalid(f"step at index {idx} must be a dict.")
 
         step_id = step.get("id")
         description = step.get("description")
         status = step.get("status")
 
         if not isinstance(step_id, str) or not step_id.strip():
-            return Command(
-                update={
-                    "messages": [
-                        ToolMessage(
-                            content=f"✗ Invalid execution plan: step at index {idx} requires a non-empty string 'id'.",
-                            tool_call_id=tool_call_id,
-                            name="set_execution_plan",
-                        )
-                    ]
-                }
-            )
+            return _invalid(f"step at index {idx} requires a non-empty string 'id'.")
         clean_id = step_id.strip()
         if clean_id in seen_ids:
-            return Command(
-                update={
-                    "messages": [
-                        ToolMessage(
-                            content=f"✗ Invalid execution plan: duplicate step id '{clean_id}'.",
-                            tool_call_id=tool_call_id,
-                            name="set_execution_plan",
-                        )
-                    ]
-                }
-            )
+            return _invalid(f"duplicate step id '{clean_id}'.")
 
         if not isinstance(description, str) or not description.strip():
-            return Command(
-                update={
-                    "messages": [
-                        ToolMessage(
-                            content=f"✗ Invalid execution plan: step '{clean_id}' requires a non-empty string 'description'.",
-                            tool_call_id=tool_call_id,
-                            name="set_execution_plan",
-                        )
-                    ]
-                }
-            )
+            return _invalid(f"step '{clean_id}' requires a non-empty string 'description'.")
 
         if status not in allowed_statuses:
-            return Command(
-                update={
-                    "messages": [
-                        ToolMessage(
-                            content=(
-                                f"✗ Invalid execution plan: step '{clean_id}' has invalid status "
-                                f"'{status}'. Allowed: 'pending', 'completed'."
-                            ),
-                            tool_call_id=tool_call_id,
-                            name="set_execution_plan",
-                        )
-                    ]
-                }
+            allowed_list = ", ".join(f"'{s}'" for s in allowed_statuses)
+            return _invalid(
+                f"step '{clean_id}' has invalid status '{status}'. Allowed: {allowed_list}."
+            )
+
+        if clean_id in existing_finished and status != existing_finished[clean_id]:
+            return _invalid(
+                f"step '{clean_id}' is already '{existing_finished[clean_id]}' and cannot be changed to '{status}'."
             )
 
         seen_ids.add(clean_id)
@@ -576,6 +573,12 @@ def set_execution_plan(
                 "description": description.strip(),
                 "status": status,
             }
+        )
+
+    missing_finished = [sid for sid in existing_finished if sid not in seen_ids]
+    if missing_finished:
+        return _invalid(
+            f"finished step(s) must be preserved when replanning: {', '.join(missing_finished)}."
         )
 
     return Command(

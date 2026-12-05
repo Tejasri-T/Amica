@@ -321,6 +321,69 @@ class TestVerifyPlanDeterministicChecks(PhaseC5TestBase):
         )
         self.assertEqual(new_turn_clean, {"valid": True, "issues": []})
 
+        # 5. New status/conflicts schema: 'unsafe' flags, 'no_restrictions_on_file' does not clear unsafe draft
+        new_schema_unsafe = agent.evaluate_plan_verification(
+            {
+                "messages": [
+                    HumanMessage(content="Check pad thai"),
+                    ToolMessage(
+                        content=json.dumps(
+                            {
+                                "status": "unsafe",
+                                "conflicts": [{"ingredient": "peanuts", "restriction": "peanuts"}],
+                                "restrictions_checked": 2,
+                                "meal": "Peanut Pad Thai",
+                            }
+                        ),
+                        tool_call_id="tc_new_unsafe",
+                        name="validate_meal_ingredients",
+                    ),
+                    AIMessage(content="You could have Pad Thai tonight."),
+                ],
+                "user_id": "user_alg",
+                "context_summary": "",
+                "active_skills": ["nutrition"],
+                "workflow_mode": "planned",
+                "plan_steps": [],
+                "mutated_state": False,
+                "verify_attempts": 0,
+                "verification_result": None,
+            }
+        )
+        self.assertIs(new_schema_unsafe["valid"], False)
+        self.assertEqual(new_schema_unsafe["issues"][0]["type"], "allergen_conflict")
+
+        unverified_draft = agent.evaluate_plan_verification(
+            {
+                "messages": [
+                    HumanMessage(content="Check noodles"),
+                    ToolMessage(
+                        content=json.dumps(
+                            {
+                                "status": "no_restrictions_on_file",
+                                "conflicts": [],
+                                "restrictions_checked": 0,
+                                "meal": "Peanut Noodles",
+                            }
+                        ),
+                        tool_call_id="tc_unverified",
+                        name="validate_meal_ingredients",
+                    ),
+                    AIMessage(content="Try Peanut Noodles."),
+                ],
+                "user_id": "user_alg",
+                "context_summary": "",
+                "active_skills": ["nutrition"],
+                "workflow_mode": "planned",
+                "plan_steps": [],
+                "mutated_state": False,
+                "verify_attempts": 0,
+                "verification_result": None,
+            }
+        )
+        self.assertIs(unverified_draft["valid"], False)
+        self.assertEqual(unverified_draft["issues"][0]["type"], "allergen_conflict")
+
     def test_should_continue_routing_gate(self) -> None:
         base_msg = [AIMessage(content="Done.")]
         self.assertEqual(
