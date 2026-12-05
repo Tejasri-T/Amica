@@ -391,7 +391,7 @@ class TestMilestoneC4Integration(PhaseC4TestBase):
         # Call 4: all steps completed
         self.assertIn("- [completed] step_2: Suggest a healthy dinner", observed_prompts[3])
 
-        # Verify validate_meal_ingredients actually ran and returned safe=True
+        # Verify validate_meal_ingredients actually ran and returned no_conflicts_found
         meal_tool_msgs = [
             m
             for m in final_state["messages"]
@@ -399,7 +399,8 @@ class TestMilestoneC4Integration(PhaseC4TestBase):
         ]
         self.assertEqual(len(meal_tool_msgs), 1)
         meal_payload = json.loads(meal_tool_msgs[0].content)
-        self.assertTrue(meal_payload["safe"])
+        self.assertEqual(meal_payload["status"], "no_conflicts_found")
+        self.assertEqual(meal_payload["conflicts"], [])
         self.assertEqual(meal_payload["meal"], "Grilled Lemon Salmon")
 
         self.assertEqual(final_state["active_skills"], ["planner", "nutrition"])

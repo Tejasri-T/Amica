@@ -78,10 +78,10 @@ function createWelcomeView(): HTMLElement {
 
   const chips = el('div', { className: 'welcome-chips' });
   const presets = [
-    { label: 'What can you do?', prompt: 'Hello, what can you do?' },
-    { label: 'Plan my day', prompt: 'Help me plan my day' },
-    { label: 'Add a task', prompt: 'I have a task to complete' },
-    { label: 'Set reminder', prompt: 'Set a reminder for tomorrow' },
+    { label: 'What can you do?', prompt: 'Hi Amica, what can you help me with?' },
+    { label: 'Plan my day', prompt: 'Help me organize and prioritize my tasks for today.' },
+    { label: 'Add a task', prompt: 'I want to add a task. Help me get started.' },
+    { label: 'Schedule something', prompt: 'Help me schedule something at a specific date and time.' },
   ];
   for (const preset of presets) {
     chips.appendChild(

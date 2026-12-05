@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 
 from langchain_core.tools import tool
 
@@ -18,9 +18,9 @@ from database import (
     create_task_record,
     delete_task_record,
     get_db_session,
-    list_task_records,
     parse_due_date,
     parse_due_time,
+    query_task_records,
     update_task_record,
 )
 from memory_tools import get_scoped_user_id
@@ -37,17 +37,19 @@ def add_task(
     recurrence: str = "none",
     depends_on_ids: Optional[list[str]] = None,
 ) -> str:
-    """Add a new task to the user's task list.
+    """Create a new task and automatically check for time-slot overlaps (returns an `overlap_warning` if the slot is taken).
+
+    Call this directly for new tasks rather than calling `check_conflicts` first. Pass `depends_on_ids` only with valid existing task UUIDs. Times are interpreted in the user's local timezone. `due_time` requires `due_date`; a call with a time but no date is rejected, so ask the user for the date instead of guessing.
 
     Args:
-        title: The name/title of the task.
-        description: A detailed description of the task.
-        due_date: Due date in YYYY-MM-DD format (e.g., '2026-10-15').
-        due_time: Due time in HH:MM format using 24-hour clock (e.g., '14:30').
-        duration_minutes: Estimated duration in minutes (default 60).
-        priority: Priority level — 'low', 'medium', or 'high'.
-        recurrence: Recurrence schedule — 'none', 'daily', 'weekly', or 'monthly'.
-        depends_on_ids: Optional list of parent task UUIDs this task depends on.
+        title: Short, clear task title.
+        description: Optional notes or details for the task.
+        due_date: Optional due date in YYYY-MM-DD format (e.g., '2026-10-15').
+        due_time: Optional start/due time in 24-hour HH:MM format (e.g., '14:30'). Requires `due_date`.
+        duration_minutes: Estimated duration in minutes (defaults to 60).
+        priority: Priority level: 'low', 'medium', or 'high' (defaults to 'medium').
+        recurrence: Recurrence schedule: 'none', 'daily', 'weekly', or 'monthly'.
+        depends_on_ids: Optional list of existing prerequisite task UUIDs that must finish before this task.
     """
     try:
         task_dict, overlap_info = create_task_record(
@@ -80,26 +82,32 @@ def get_tasks(
     priority: Optional[str] = None,
     due_date: Optional[str] = None,
     upcoming_days: Optional[int] = None,
+    limit: int = 50,
 ) -> str:
-    """Retrieve tasks from the user's task list, optionally filtered.
+    """Retrieve tasks from the user's task list with optional filters. Omit all filters to list tasks (up to `limit`).
+
+    Returns the matching tasks plus `total` (matches found) and `truncated` (true if more matched than `limit`). If truncated, narrow the filters or tell the user the list is partial.
 
     Args:
-        status: Filter by status — 'pending', 'in_progress', or 'completed'.
-        priority: Filter by priority — 'low', 'medium', or 'high'.
-        due_date: Filter by specific due date in YYYY-MM-DD format.
-        upcoming_days: Show tasks due within the next N days.
+        status: Optional status filter: 'pending', 'in_progress', or 'completed'.
+        priority: Optional priority filter: 'low', 'medium', or 'high'.
+        due_date: Optional exact due date filter in YYYY-MM-DD format.
+        upcoming_days: Optional window returning tasks due within the next N days (from today).
+        limit: Maximum tasks to return (defaults to 50, max 200).
     """
     try:
-        tasks = list_task_records(
+        tasks, total, truncated = query_task_records(
             status=status,
             priority=priority,
             due_date=due_date,
             upcoming_days=upcoming_days,
+            limit=limit,
         )
         if not tasks:
-            return "No tasks found matching the given criteria."
+            return "No tasks found matching the given criteria. (total=0, truncated=false)"
 
-        result = f"Found {len(tasks)} task(s):\n\n"
+        header = f"Found {total} task(s) (showing {len(tasks)}, total={total}, truncated={str(truncated).lower()}):\n\n"
+        result = header
         for t in tasks:
             status_val = t["status"] or "pending"
             priority_val = t["priority"] or "medium"
@@ -143,25 +151,32 @@ def update_task(
     due_time: Optional[str] = None,
     duration_minutes: Optional[int] = None,
     priority: Optional[str] = None,
-    status: Optional[str] = None,
+    status: Optional[Literal["pending", "in_progress"]] = None,
     recurrence: Optional[str] = None,
     depends_on_ids: Optional[list[str]] = None,
 ) -> str:
-    """Update an existing task's fields.
+    """Update specific fields of an existing task (partial update: pass only the fields you want to change) and check for schedule overlaps.
+
+    Do NOT use `update_task` to mark a task 'completed'; use `complete_task` so dependency checks and recurrence rules run. Ask the user for confirmation before agent-initiated rescheduling of an existing appointment. `due_time` requires a due date on the task (existing or passed).
 
     Args:
-        task_id: The UUID of the task to update.
-        title: New title for the task.
-        description: New description.
+        task_id: UUID of the existing task to update.
+        title: New task title.
+        description: New task description.
         due_date: New due date in YYYY-MM-DD format.
-        due_time: New due time in HH:MM format.
+        due_time: New due time in 24-hour HH:MM format.
         duration_minutes: New duration in minutes.
-        priority: New priority — 'low', 'medium', or 'high'.
-        status: New status — 'pending', 'in_progress', or 'completed'.
-        recurrence: New recurrence — 'none', 'daily', 'weekly', or 'monthly'.
-        depends_on_ids: Optional list of parent task UUIDs replacing existing dependencies.
+        priority: New priority: 'low', 'medium', or 'high'.
+        status: New status: 'pending' or 'in_progress' (use `complete_task` for 'completed').
+        recurrence: New recurrence: 'none', 'daily', 'weekly', or 'monthly'.
+        depends_on_ids: Optional full replacement list of prerequisite task UUIDs (pass [] to clear dependencies).
     """
     try:
+        if status is not None and str(status).strip().lower() not in ("pending", "in_progress"):
+            return (
+                "✗ Error updating task: status must be 'pending' or 'in_progress'. "
+                "Use complete_task to mark a task as completed."
+            )
         task_dict, overlap_info, code = update_task_record(
             task_id=task_id,
             title=title,
@@ -194,11 +209,13 @@ def update_task(
 
 @tool
 def complete_task(task_id: str, force: bool = False) -> str:
-    """Mark a task as completed.
+    """Mark a task as completed (and spawn the next occurrence if recurring).
+
+    If the task is blocked by incomplete prerequisites, this returns a blocked notice listing them instead of completing. Never set `force=True` without the user's explicit confirmation in the current conversation.
 
     Args:
-        task_id: The UUID of the task to mark as completed.
-        force: Set True only after user confirmation to override incomplete dependencies.
+        task_id: UUID of the task to mark completed.
+        force: Set True ONLY after the user explicitly confirms overriding incomplete prerequisites.
     """
     try:
         result, code = complete_task_record(
@@ -238,10 +255,12 @@ def complete_task(task_id: str, force: bool = False) -> str:
 
 @tool
 def delete_task(task_id: str) -> str:
-    """Delete a task from the task list.
+    """Permanently delete a task identified by UUID. This cannot be undone.
+
+    Only call this when the user has explicitly asked to delete that specific task. If the target is ambiguous, ask which task they mean. If you inferred the deletion yourself (for example while resolving a conflict), ask for confirmation first. Never delete unrelated tasks.
 
     Args:
-        task_id: The UUID of the task to delete.
+        task_id: UUID of the task to delete.
     """
     try:
         title, code = delete_task_record(task_id)
@@ -260,12 +279,12 @@ def check_conflicts(
     due_time: str,
     duration_minutes: int = 60,
 ) -> str:
-    """Check if a proposed time slot conflicts with existing tasks.
+    """Read-only availability check: test whether a proposed time slot overlaps existing open tasks without creating or modifying any task. Times are in the user's local timezone.
 
     Args:
-        due_date: The date to check in YYYY-MM-DD format.
-        due_time: The time to check in HH:MM format.
-        duration_minutes: Duration of the proposed task in minutes.
+        due_date: Date to check in YYYY-MM-DD format.
+        due_time: Start time to check in 24-hour HH:MM format.
+        duration_minutes: Proposed duration in minutes (defaults to 60).
     """
     try:
         parsed_date = parse_due_date(due_date)
