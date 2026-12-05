@@ -373,12 +373,167 @@ body {
   background: linear-gradient(135deg, rgba(102, 107, 100, 0.2) 0%, rgba(102, 107, 100, 0.1) 100%);
   border: 1px solid rgba(102, 107, 100, 0.2);
   color: var(--hud-ice);
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .chat-message.assistant .message-bubble {
   background: linear-gradient(135deg, rgba(116, 139, 145, 0.12) 0%, rgba(116, 139, 145, 0.06) 100%);
   border: 1px solid rgba(116, 139, 145, 0.15);
   color: var(--hud-ice);
+  word-break: break-word;
+}
+
+/* ---- Markdown Rendering ---- */
+.markdown-body > *:first-child {
+  margin-top: 0;
+}
+
+.markdown-body > *:last-child {
+  margin-bottom: 0;
+}
+
+.markdown-body .md-p {
+  margin: 0 0 0.65em 0;
+}
+
+.markdown-body .md-heading {
+  font-family: var(--font-display);
+  color: var(--hud-accent);
+  letter-spacing: 0.6px;
+  font-weight: 600;
+  line-height: 1.35;
+  margin: 0.9em 0 0.4em 0;
+}
+
+.markdown-body .md-h1 {
+  font-size: 1.12rem;
+}
+
+.markdown-body .md-h2 {
+  font-size: 1.02rem;
+}
+
+.markdown-body .md-h3 {
+  font-size: 0.95rem;
+}
+
+.markdown-body .md-h4,
+.markdown-body .md-h5,
+.markdown-body .md-h6 {
+  font-size: 0.88rem;
+}
+
+.markdown-body .md-list {
+  margin: 0.35em 0 0.7em 0;
+  padding-left: 1.45em;
+}
+
+.markdown-body .md-list > li {
+  margin: 0.3em 0;
+}
+
+.markdown-body .md-list > li::marker {
+  color: var(--hud-accent);
+}
+
+.markdown-body .md-list .md-list {
+  margin: 0.25em 0 0.25em 0;
+}
+
+.markdown-body strong {
+  color: #f3faf9;
+  font-weight: 600;
+}
+
+.markdown-body em {
+  color: var(--hud-slate);
+  font-style: italic;
+}
+
+.markdown-body del {
+  opacity: 0.7;
+}
+
+.markdown-body .md-inline-code {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  background: rgba(23, 31, 34, 0.75);
+  border: 1px solid rgba(116, 139, 145, 0.28);
+  border-radius: var(--radius-sm);
+  padding: 1px 5px;
+  color: var(--hud-accent);
+}
+
+.markdown-body .md-code-block {
+  margin: 0.65em 0;
+  padding: 10px 12px;
+  background: rgba(16, 23, 26, 0.85);
+  border: 1px solid rgba(116, 139, 145, 0.25);
+  border-radius: var(--radius-sm);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 0.84rem;
+  line-height: 1.5;
+  color: var(--hud-ice);
+}
+
+.markdown-body .md-code-lang {
+  font-family: var(--font-display);
+  font-size: 0.58rem;
+  letter-spacing: 1.5px;
+  text-transform: uppercase;
+  color: var(--hud-steel);
+  margin-bottom: 6px;
+}
+
+.markdown-body .md-blockquote {
+  margin: 0.55em 0;
+  padding: 6px 12px;
+  border-left: 3px solid var(--hud-accent);
+  background: rgba(116, 139, 145, 0.08);
+  color: var(--hud-slate);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+}
+
+.markdown-body .md-hr {
+  border: none;
+  border-top: 1px solid rgba(116, 139, 145, 0.25);
+  margin: 0.75em 0;
+}
+
+.markdown-body .md-link {
+  color: var(--hud-accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.markdown-body .md-link:hover {
+  color: var(--hud-ice);
+}
+
+.markdown-body .md-table-wrap {
+  margin: 0.65em 0;
+  overflow-x: auto;
+}
+
+.markdown-body .md-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+}
+
+.markdown-body .md-table th,
+.markdown-body .md-table td {
+  border: 1px solid rgba(116, 139, 145, 0.25);
+  padding: 6px 10px;
+  text-align: left;
+}
+
+.markdown-body .md-table th {
+  background: rgba(116, 139, 145, 0.14);
+  color: var(--hud-accent);
+  font-weight: 600;
 }
 
 .message-time {
