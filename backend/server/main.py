@@ -6,6 +6,7 @@ Serves the async LangGraph chat agent and task management REST API.
 from __future__ import annotations
 
 import asyncio
+import anyio
 import hashlib
 import json
 import logging
@@ -984,6 +985,7 @@ async def chat_stream(
     async def event_generator():
         token = current_user_id_var.set(user_id)
         completed = False
+        released = False
         chunks: list[str] = []
         try:
             prev_assistant_question = await _resolve_prev_assistant_question(
@@ -1010,11 +1012,17 @@ async def chat_stream(
                 prev_assistant_question=prev_assistant_question,
             )
             yield f"data: {json.dumps({'done': True, 'timestamp': ts, 'thread_id': thread_id})}\n\n"
+        except (asyncio.CancelledError, GeneratorExit):
+            with anyio.CancelScope(shield=True):
+                await agent.save_partial_assistant_message(thread_id, "".join(chunks))
+                await _release_chat_request(cache_key)
+                released = True
+            raise
         except Exception:
             logger.exception("Streaming error during /chat/stream")
             yield f"data: {json.dumps({'error': 'Unable to complete streamed response'})}\n\n"
         finally:
-            if not completed:
+            if not completed and not released:
                 await _release_chat_request(cache_key)
             current_user_id_var.reset(token)
 

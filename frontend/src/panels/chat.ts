@@ -22,6 +22,7 @@ let chatInputEl: HTMLInputElement | null = null;
 let sendBtnEl: HTMLButtonElement | null = null;
 let newChatBtnEl: HTMLButtonElement | null = null;
 let refreshBriefingBtnEl: HTMLButtonElement | null = null;
+let activeAbortController: AbortController | null = null;
 
 function scrollToBottom(): void {
   if (messagesContainer) {
@@ -33,15 +34,25 @@ function updateHeaderControls(): void {
   if (msgCountEl) {
     msgCountEl.textContent = `${state.messages.length} MESSAGES`;
   }
-  const disabled = state.isStreaming || state.historyLoading;
   if (chatInputEl) {
-    chatInputEl.disabled = disabled;
+    chatInputEl.disabled = state.historyLoading;
     chatInputEl.placeholder = state.historyLoading
       ? 'Restoring conversation history...'
       : 'Enter your message...';
   }
-  if (sendBtnEl) sendBtnEl.disabled = disabled;
-  if (newChatBtnEl) newChatBtnEl.disabled = disabled;
+  if (sendBtnEl) {
+    const nextAction = state.isStreaming ? 'stop-stream' : 'send-chat';
+    if (sendBtnEl.dataset.action !== nextAction) {
+      sendBtnEl.dataset.action = nextAction;
+      sendBtnEl.classList.toggle('is-stop', state.isStreaming);
+      const label = state.isStreaming ? 'Stop generating' : 'Send message';
+      sendBtnEl.title = label;
+      sendBtnEl.setAttribute('aria-label', label);
+      setStaticSvg(sendBtnEl, state.isStreaming ? ICONS.stop : ICONS.send);
+    }
+    sendBtnEl.disabled = state.isStreaming ? false : state.historyLoading;
+  }
+  if (newChatBtnEl) newChatBtnEl.disabled = state.isStreaming || state.historyLoading;
   if (refreshBriefingBtnEl) {
     refreshBriefingBtnEl.style.display = isBriefingVisible() ? 'none' : 'inline-flex';
   }
@@ -180,7 +191,11 @@ function buildStreamingAssistantElements(): {
   return { root, bubble, cursor, timeEl };
 }
 
-async function* streamMessage(message: string, requestId: string): AsyncGenerator<string, void> {
+async function* streamMessage(
+  message: string,
+  requestId: string,
+  signal: AbortSignal
+): AsyncGenerator<string, void> {
   const res = await fetch(`${API_BASE}/chat/stream`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -189,6 +204,7 @@ async function* streamMessage(message: string, requestId: string): AsyncGenerato
       thread_id: state.threadId,
       request_id: requestId,
     }),
+    signal,
   });
 
   if (res.status === 409) {
@@ -296,6 +312,8 @@ async function executeStreamAttempt(
 
   let receivedTokens = false;
   let rafId: number | null = null;
+  const abortController = new AbortController();
+  activeAbortController = abortController;
 
   const renderStreamingMarkdown = (includeCursor: boolean): void => {
     renderMarkdownInto(bubble, assistantMsg.content);
@@ -321,10 +339,13 @@ async function executeStreamAttempt(
   };
 
   try {
-    for await (const token of streamMessage(prompt, requestId)) {
+    for await (const token of streamMessage(prompt, requestId, abortController.signal)) {
       receivedTokens = true;
       assistantMsg.content += token;
       scheduleStreamingRender();
+    }
+    if (abortController.signal.aborted) {
+      throw new DOMException('Response stopped by user', 'AbortError');
     }
 
     cancelScheduledRender();
@@ -338,7 +359,12 @@ async function executeStreamAttempt(
     // Refresh proactive briefing in the background in case tasks changed
     void fetchBriefing(false);
   } catch (err) {
-    console.error('Streaming error:', err);
+    const wasAborted =
+      abortController.signal.aborted ||
+      (err instanceof DOMException && err.name === 'AbortError');
+    if (!wasAborted) {
+      console.error('Streaming error:', err);
+    }
     cancelScheduledRender();
     bubble.classList.remove('streaming');
     bubble.removeAttribute('id');
@@ -346,28 +372,37 @@ async function executeStreamAttempt(
 
     let keptIndex: number | null = assistantIndex;
     if (!receivedTokens && !assistantMsg.content) {
-      // Remove empty assistant placeholder so retry stays tidy
+      // Remove empty assistant placeholder so retry/stop stays tidy
       const domNode = messagesContainer.children[assistantIndex];
       if (domNode) domNode.remove();
       state.messages.splice(assistantIndex, 1);
       keptIndex = null;
     } else {
       renderStreamingMarkdown(false);
+      if (wasAborted) {
+        assistantMsg.timestamp = getTimeString();
+        timeEl.textContent = assistantMsg.timestamp;
+      }
     }
 
-    const detail =
-      err instanceof Error && err.message
-        ? err.message
-        : 'Connection interrupted during response.';
-    state.streamError = {
-      message: receivedTokens
-        ? `Stream interrupted (${detail}). Partial response preserved — click Retry to continue.`
-        : `Unable to complete request (${detail}). Click Retry to try again safely.`,
-      prompt,
-      requestId,
-      assistantMsgIndex: keptIndex,
-    };
+    if (!wasAborted) {
+      const detail =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Connection interrupted during response.';
+      state.streamError = {
+        message: receivedTokens
+          ? `Stream interrupted (${detail}). Partial response preserved — click Retry to continue.`
+          : `Unable to complete request (${detail}). Click Retry to try again safely.`,
+        prompt,
+        requestId,
+        assistantMsgIndex: keptIndex,
+      };
+    }
   } finally {
+    if (activeAbortController === abortController) {
+      activeAbortController = null;
+    }
     state.isStreaming = false;
     updateHeaderControls();
     renderStreamErrorBanner();
@@ -544,7 +579,8 @@ export function initChatPanel(container: HTMLElement): void {
   sendBtnEl = el('button', {
     className: 'chat-send-btn',
     id: 'send-btn',
-    attrs: { type: 'button', 'data-action': 'send-chat' },
+    title: 'Send message',
+    attrs: { type: 'button', 'data-action': 'send-chat', 'aria-label': 'Send message' },
   });
   setStaticSvg(sendBtnEl, ICONS.send);
   wrapper.append(chatInputEl, sendBtnEl);
@@ -580,6 +616,8 @@ export function initChatPanel(container: HTMLElement): void {
     const action = target.dataset.action;
     if (action === 'send-chat') {
       void sendChatMessage();
+    } else if (action === 'stop-stream') {
+      activeAbortController?.abort();
     } else if (action === 'new-chat') {
       startNewConversation();
     } else if (action === 'refresh-briefing') {

@@ -1303,6 +1303,32 @@ async def get_thread_history(thread_id: str) -> list[dict[str, str]]:
     return history
 
 
+async def save_partial_assistant_message(thread_id: str, partial_text: str) -> None:
+    """Persist partial streamed output (or close a trailing tool turn) when stopped mid-stream."""
+    if graph is None:
+        return
+
+    config = {"configurable": {"thread_id": thread_id}}
+    cleaned = partial_text.strip()
+    if cleaned:
+        await graph.aupdate_state(
+            config,
+            {"messages": [AIMessage(content=cleaned)]},
+            as_node="agent_node",
+        )
+        return
+
+    state = await graph.aget_state(config)
+    values = getattr(state, "values", None) if state is not None else None
+    raw_messages = list(values.get("messages", [])) if isinstance(values, dict) else []
+    if raw_messages and isinstance(raw_messages[-1], ToolMessage):
+        await graph.aupdate_state(
+            config,
+            {"messages": [AIMessage(content="Response stopped.")]},
+            as_node="agent_node",
+        )
+
+
 async def clear_thread_history(thread_id: str) -> None:
     """Delete checkpointed conversation state for the given thread_id."""
     if graph is None:
