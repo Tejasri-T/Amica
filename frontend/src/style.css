@@ -744,6 +744,19 @@ body {
   height: 18px;
 }
 
+.chat-send-btn.is-stop {
+  border-radius: 50%;
+  background: rgba(227, 238, 236, 0.16);
+  border-color: rgba(227, 238, 236, 0.42);
+  color: var(--hud-ice);
+}
+
+.chat-send-btn.is-stop:hover {
+  background: rgba(227, 238, 236, 0.26);
+  border-color: rgba(227, 238, 236, 0.65);
+  box-shadow: 0 0 14px rgba(227, 238, 236, 0.16);
+}
+
 .chat-input-hint {
   font-family: var(--font-mono);
   font-size: 0.65rem;
