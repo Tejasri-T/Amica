@@ -1,0 +1,10 @@
+{
+  "version": 2,
+  "name": "spec-create",
+  "owner": "djalmaaraujo",
+  "repo": "claude-code-plugins",
+  "path": "plugins/planner/skills/spec-create",
+  "branch": "main",
+  "sha": "6cdbd609ada2a98290e563edfa550d6a843645f2",
+  "source": "manual"
+}
