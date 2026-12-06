@@ -1,0 +1,199 @@
+{
+  "schema_version": "1.0.0",
+  "updated_at": "2026-12-06",
+  "source_attribution": "Educational clinical reference tags informed by MedlinePlus, NIH NIDDK/NHLBI, ICMR-NIN dietary guidelines, and ACSM/GINA general physical-activity precautions. Not medical advice.",
+  "ambiguous_terms": {
+    "sugar": {
+      "prompt": "'Sugar' can refer to several distinct conditions. Which one did you mean?",
+      "candidates": ["Type 2 diabetes", "Type 1 diabetes", "Prediabetes"]
+    },
+    "high sugar": {
+      "prompt": "'High sugar' could mean Type 2 diabetes, Type 1 diabetes, or prediabetes. Which applies?",
+      "candidates": ["Type 2 diabetes", "Type 1 diabetes", "Prediabetes"]
+    },
+    "bp": {
+      "prompt": "'BP' can refer to high blood pressure (hypertension) or low blood pressure (hypotension). Which one do you mean?",
+      "candidates": ["Hypertension (high blood pressure)", "Hypotension (low blood pressure)"]
+    },
+    "blood pressure": {
+      "prompt": "Could you clarify whether you mean high blood pressure (hypertension) or low blood pressure (hypotension)?",
+      "candidates": ["Hypertension", "Hypotension"]
+    },
+    "thyroid": {
+      "prompt": "'Thyroid' can refer to an underactive thyroid (hypothyroidism) or overactive thyroid (hyperthyroidism). Which one is it?",
+      "candidates": ["Hypothyroidism", "Hyperthyroidism"]
+    },
+    "diabetes": {
+      "prompt": "Could you clarify whether this is Type 2 diabetes, Type 1 diabetes, or gestational diabetes?",
+      "candidates": ["Type 2 diabetes", "Type 1 diabetes", "Gestational diabetes"]
+    },
+    "cholesterol": {
+      "prompt": "Did you mean high cholesterol (hypercholesterolemia) or elevated triglycerides?",
+      "candidates": ["Hypercholesterolemia", "Hypertriglyceridemia"]
+    }
+  },
+  "conditions": {
+    "type_2_diabetes": {
+      "canonical_name": "Type 2 diabetes",
+      "icd10_code": "E11",
+      "aliases": ["type 2 diabetes", "type ii diabetes", "t2d", "adult onset diabetes", "non-insulin-dependent diabetes"],
+      "nutrition_flags": ["low_gi", "high_fiber", "limit_added_sugar", "consistent_carb_distribution"],
+      "fitness_flags": ["monitor_blood_glucose_around_exercise", "prefer_regular_aerobic_and_resistance"],
+      "aqi_sensitivity": "normal",
+      "high_risk_clinical": false
+    },
+    "type_1_diabetes": {
+      "canonical_name": "Type 1 diabetes",
+      "icd10_code": "E10",
+      "aliases": ["type 1 diabetes", "type i diabetes", "t1d", "insulin dependent diabetes"],
+      "nutrition_flags": ["carb_counting_awareness", "avoid_unsupervised_fasting_or_crash_diets"],
+      "fitness_flags": ["hypoglycemia_precaution", "monitor_blood_glucose_around_exercise"],
+      "aqi_sensitivity": "normal",
+      "high_risk_clinical": true
+    },
+    "prediabetes": {
+      "canonical_name": "Prediabetes",
+      "icd10_code": "R73.03",
+      "aliases": ["prediabetes", "pre-diabetes", "borderline diabetes", "impaired fasting glucose"],
+      "nutrition_flags": ["low_gi", "high_fiber", "limit_added_sugar"],
+      "fitness_flags": ["regular_moderate_aerobic_and_strength"],
+      "aqi_sensitivity": "normal",
+      "high_risk_clinical": false
+    },
+    "hypertension": {
+      "canonical_name": "Hypertension",
+      "icd10_code": "I10",
+      "aliases": ["hypertension", "high blood pressure", "essential hypertension", "htn"],
+      "nutrition_flags": ["low_sodium", "dash_aligned", "potassium_rich_whole_foods"],
+      "fitness_flags": ["avoid_maximal_breath_holding_valsalva", "favor_steady_aerobic_and_moderate_resistance"],
+      "aqi_sensitivity": "normal",
+      "high_risk_clinical": false
+    },
+    "pcos": {
+      "canonical_name": "Polycystic ovary syndrome",
+      "icd10_code": "E28.2",
+      "aliases": ["pcos", "pcod", "polycystic ovary syndrome", "polycystic ovarian syndrome"],
+      "nutrition_flags": ["low_gi", "high_fiber", "adequate_protein", "limit_refined_sugar"],
+      "fitness_flags": ["combine_resistance_and_moderate_cardio"],
+      "aqi_sensitivity": "normal",
+      "high_risk_clinical": false
+    },
+    "asthma": {
+      "canonical_name": "Asthma",
+      "icd10_code": "J45",
+      "aliases": ["asthma", "bronchial asthma", "exercise induced asthma", "exercise-induced bronchoconstriction"],
+      "nutrition_flags": [],
+      "fitness_flags": ["gradual_warmup_and_cooldown", "carry_prescribed_reliever_inhaler", "prefer_indoor_on_poor_aqi"],
+      "aqi_sensitivity": "high",
+      "high_risk_clinical": false
+    },
+    "gerd": {
+      "canonical_name": "Gastroesophageal reflux disease",
+      "icd10_code": "K21",
+      "aliases": ["gerd", "acid reflux", "acidity", "heartburn", "gastroesophageal reflux"],
+      "nutrition_flags": ["avoid_spicy_late", "smaller_frequent_meals", "limit_late_night_caffeine_and_fried_foods"],
+      "fitness_flags": ["avoid_vigorous_supine_exercise_soon_after_meals"],
+      "aqi_sensitivity": "normal",
+      "high_risk_clinical": false
+    },
+    "hypothyroidism": {
+      "canonical_name": "Hypothyroidism",
+      "icd10_code": "E03.9",
+      "aliases": ["hypothyroidism", "underactive thyroid"],
+      "nutrition_flags": ["adequate_protein", "high_fiber", "separate_iron_calcium_supplements_from_thyroid_meds"],
+      "fitness_flags": ["progressive_intensity_respecting_fatigue"],
+      "aqi_sensitivity": "normal",
+      "high_risk_clinical": false
+    },
+    "hypercholesterolemia": {
+      "canonical_name": "Hypercholesterolemia",
+      "icd10_code": "E78.0",
+      "aliases": ["hypercholesterolemia", "high cholesterol", "dyslipidemia", "high ldl"],
+      "nutrition_flags": ["limit_saturated_and_trans_fat", "high_soluble_fiber", "prefer_unsaturated_fats"],
+      "fitness_flags": ["regular_aerobic_cardio"],
+      "aqi_sensitivity": "normal",
+      "high_risk_clinical": false
+    },
+    "gout": {
+      "canonical_name": "Gout",
+      "icd10_code": "M10.9",
+      "aliases": ["gout", "hyperuricemia", "high uric acid"],
+      "nutrition_flags": ["limit_high_purine_foods", "limit_fructose_and_alcohol", "adequate_hydration"],
+      "fitness_flags": ["avoid_joint_loading_during_acute_flares", "low_impact_during_recovery"],
+      "aqi_sensitivity": "normal",
+      "high_risk_clinical": false
+    },
+    "iron_deficiency_anemia": {
+      "canonical_name": "Iron deficiency anemia",
+      "icd10_code": "D50.9",
+      "aliases": ["iron deficiency anemia", "anemia", "anaemia", "low iron", "low hemoglobin"],
+      "nutrition_flags": ["iron_rich_foods_with_vitamin_c", "avoid_tea_coffee_with_iron_rich_meals"],
+      "fitness_flags": ["pace_high_intensity_endurance_until_iron_replete"],
+      "aqi_sensitivity": "normal",
+      "high_risk_clinical": false
+    },
+    "knee_injury": {
+      "canonical_name": "Knee injury or osteoarthritis",
+      "icd10_code": "M17.9",
+      "aliases": ["knee injury", "knee pain", "knee osteoarthritis", "acl injury", "meniscus injury"],
+      "nutrition_flags": [],
+      "fitness_flags": ["avoid_high_impact", "prefer_cycling_swimming_or_controlled_quad_hip_strength"],
+      "aqi_sensitivity": "normal",
+      "high_risk_clinical": false
+    },
+    "lower_back_pain": {
+      "canonical_name": "Lower back pain",
+      "icd10_code": "M54.5",
+      "aliases": ["lower back pain", "low back pain", "lumbar pain", "sciatica", "slip disc"],
+      "nutrition_flags": [],
+      "fitness_flags": ["prioritize_core_stability", "avoid_heavy_spinal_flexion_loading", "prefer_walking_and_low_impact"],
+      "aqi_sensitivity": "normal",
+      "high_risk_clinical": false
+    },
+    "shoulder_injury": {
+      "canonical_name": "Shoulder injury",
+      "icd10_code": "M75.9",
+      "aliases": ["shoulder injury", "shoulder pain", "rotator cuff injury", "frozen shoulder"],
+      "nutrition_flags": [],
+      "fitness_flags": ["avoid_heavy_overhead_pressing", "prioritize_scapular_mobility_and_lower_body_cardio"],
+      "aqi_sensitivity": "normal",
+      "high_risk_clinical": false
+    },
+    "chronic_kidney_disease": {
+      "canonical_name": "Chronic kidney disease",
+      "icd10_code": "N18.9",
+      "aliases": ["chronic kidney disease", "ckd", "kidney disease", "renal impairment"],
+      "nutrition_flags": ["clinician_guided_protein_potassium_phosphorus_sodium"],
+      "fitness_flags": ["moderate_low_to_moderate_intensity_with_clinician_clearance"],
+      "aqi_sensitivity": "normal",
+      "high_risk_clinical": true
+    },
+    "heart_disease": {
+      "canonical_name": "Coronary heart disease",
+      "icd10_code": "I25.9",
+      "aliases": ["heart disease", "coronary artery disease", "cardiac disease", "ischemic heart disease", "angina"],
+      "nutrition_flags": ["low_sodium", "limit_saturated_and_trans_fat", "clinician_guided_cardiac_diet"],
+      "fitness_flags": ["require_cardiologist_exercise_clearance", "avoid_unsupervised_max_effort_intervals"],
+      "aqi_sensitivity": "high",
+      "high_risk_clinical": true
+    },
+    "pregnancy": {
+      "canonical_name": "Pregnancy",
+      "icd10_code": "Z33.1",
+      "aliases": ["pregnancy", "pregnant", "expecting"],
+      "nutrition_flags": ["avoid_calorie_restriction_or_weight_loss_diets", "folate_iron_calcium_hydration_focus"],
+      "fitness_flags": ["avoid_supine_after_first_trimester_and_contact_fall_risk", "clinician_guided_prenatal_activity"],
+      "aqi_sensitivity": "high",
+      "high_risk_clinical": true
+    },
+    "celiac_disease": {
+      "canonical_name": "Celiac disease",
+      "icd10_code": "K90.0",
+      "aliases": ["celiac disease", "coeliac disease", "celiac"],
+      "nutrition_flags": ["strict_gluten_free"],
+      "fitness_flags": [],
+      "aqi_sensitivity": "normal",
+      "high_risk_clinical": false
+    }
+  }
+}

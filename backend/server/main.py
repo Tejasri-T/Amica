@@ -14,7 +14,7 @@ import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import BackgroundTasks, Body, Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -35,17 +35,46 @@ from database import (
     ALLOWED_ORIGINS,
     clear_llm_router_preferences,
     complete_task_record,
+    create_health_metric,
+    create_meal_log,
+    create_or_update_user_condition,
+    create_workout_session,
+    delete_diet_plan,
+    delete_health_metric,
+    delete_meal_log,
     delete_memory,
     delete_task_record,
+    delete_user_condition,
+    delete_workout_session,
+    get_active_condition_constraints,
+    get_active_diet_plan,
+    get_health_metric_trend,
+    get_health_profile,
+    get_latest_weight_kg,
     get_memory_summary,
+    get_nutrition_summary,
     get_proactive_signals,
+    get_readiness_summary,
+    get_workout_summary,
     init_db,
+    list_diet_plans,
+    list_health_metrics,
+    list_meal_logs,
     list_memories,
     list_task_records,
+    list_user_conditions,
+    list_workout_sessions,
     load_llm_router_preferences,
     parse_uuid,
+    save_diet_plan,
     save_llm_router_preferences,
+    update_diet_plan,
+    update_health_metric,
+    update_meal_log,
     update_memory,
+    update_user_condition,
+    update_workout_session,
+    upsert_health_profile,
     validate_memory_category,
 )
 from llm_router import get_router_registry
@@ -54,6 +83,8 @@ from memory_tools import (
     current_user_id_var,
     run_background_memory_extraction,
 )
+from skills import _validate_meal_ingredients_impl
+from wellness_lookup import lookup_activity_met, lookup_health_condition_data
 
 logger = logging.getLogger("amica.api")
 
@@ -1236,3 +1267,638 @@ async def delete_task_endpoint(task_id: str):
     if code == "not_found":
         raise HTTPException(status_code=404, detail="Task not found")
     return {"message": f"Task '{title}' deleted"}
+
+
+# ---------------------------------------------------------------------------
+# Wellness, Nutrition, Fitness & Condition Request Schemas & Routes
+# ---------------------------------------------------------------------------
+class HealthProfileUpdateRequest(BaseModel):
+    age: Optional[int] = None
+    sex: Optional[str] = None
+    height_cm: Optional[float] = None
+    activity_level: Optional[str] = None
+    goal: Optional[str] = None
+    dietary_preferences: Optional[list[str]] = None
+    allergies: Optional[list[str]] = None
+    water_target_ml: Optional[int] = None
+    sleep_target_hrs: Optional[float] = None
+    weekly_workout_days: Optional[int] = None
+
+
+class ConditionCreateRequest(BaseModel):
+    canonical_name: str
+    condition_key: Optional[str] = None
+    icd10_code: Optional[str] = None
+    status: str = "active"
+    severity: Optional[str] = None
+    notes: Optional[str] = None
+    constraint_tags: Optional[dict[str, Any]] = None
+
+
+class ConditionUpdateRequest(BaseModel):
+    status: Optional[str] = None
+    severity: Optional[str] = None
+    notes: Optional[str] = None
+
+
+class HealthMetricCreateRequest(BaseModel):
+    metric_type: str
+    value: float
+    unit: Optional[str] = None
+    measurement_type: str = "point"
+    sleep_start: Optional[str] = None
+    sleep_end: Optional[str] = None
+    wake_date: Optional[str] = None
+    notes: Optional[str] = None
+    source: str = "manual_ui"
+    logged_at: Optional[str] = None
+
+
+class HealthMetricUpdateRequest(BaseModel):
+    value: Optional[float] = None
+    unit: Optional[str] = None
+    notes: Optional[str] = None
+    logged_at: Optional[str] = None
+
+
+class WorkoutCreateRequest(BaseModel):
+    activity_type: str
+    duration_minutes: int
+    calories_burned: Optional[int] = None
+    distance_km: Optional[float] = None
+    distance_unit: str = "km"
+    avg_heart_rate: Optional[int] = None
+    max_heart_rate: Optional[int] = None
+    notes: Optional[str] = None
+    source: str = "manual_ui"
+    logged_at: Optional[str] = None
+
+
+class WorkoutUpdateRequest(BaseModel):
+    activity_type: Optional[str] = None
+    duration_minutes: Optional[int] = None
+    calories_burned: Optional[int] = None
+    distance_km: Optional[float] = None
+    avg_heart_rate: Optional[int] = None
+    notes: Optional[str] = None
+    logged_at: Optional[str] = None
+
+
+class DietPlanCreateRequest(BaseModel):
+    name: str
+    goal: Optional[str] = None
+    target_calories: Optional[int] = None
+    target_protein_g: Optional[int] = None
+    target_carbs_g: Optional[int] = None
+    target_fat_g: Optional[int] = None
+    meals: list[dict[str, Any]]
+
+
+class DietPlanUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    target_calories: Optional[int] = None
+    target_protein_g: Optional[int] = None
+    target_carbs_g: Optional[int] = None
+    target_fat_g: Optional[int] = None
+    meals: Optional[list[dict[str, Any]]] = None
+    is_active: Optional[bool] = None
+
+
+class MealLogCreateRequest(BaseModel):
+    meal_name: str
+    meal_type: str = "snack"
+    ingredients: Optional[list[str]] = None
+    calories: int = 0
+    protein_g: float = 0.0
+    carbs_g: float = 0.0
+    fat_g: float = 0.0
+    fiber_g: float = 0.0
+    calculation_id: Optional[str] = None
+    source: str = "manual_ui"
+    logged_at: Optional[str] = None
+
+
+class MealLogUpdateRequest(BaseModel):
+    meal_name: Optional[str] = None
+    meal_type: Optional[str] = None
+    calories: Optional[int] = None
+    protein_g: Optional[float] = None
+    carbs_g: Optional[float] = None
+    fat_g: Optional[float] = None
+    fiber_g: Optional[float] = None
+    ingredients: Optional[list[str]] = None
+    logged_at: Optional[str] = None
+
+
+@app.get("/wellness/context")
+async def wellness_context_endpoint(
+    target_date: Optional[str] = Query(default=None),
+    tz_name: Optional[str] = Query(default=None),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Return user-scoped Level 2 wellness dashboard context & readiness summary."""
+    return get_readiness_summary(user_id=user_id, target_date=target_date, tz_name=tz_name)
+
+
+@app.get("/wellness/profile")
+async def get_wellness_profile_endpoint(user_id: str = Depends(get_current_user_id)):
+    """Return the user's UserHealthProfile."""
+    return {"profile": get_health_profile(user_id=user_id)}
+
+
+@app.put("/wellness/profile")
+async def put_wellness_profile_endpoint(
+    body: HealthProfileUpdateRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Create or update the user's UserHealthProfile."""
+    try:
+        profile = upsert_health_profile(
+            user_id=user_id,
+            age=body.age,
+            sex=body.sex,
+            height_cm=body.height_cm,
+            activity_level=body.activity_level,
+            goal=body.goal,
+            dietary_preferences=body.dietary_preferences,
+            allergies=body.allergies,
+            water_target_ml=body.water_target_ml,
+            sleep_target_hrs=body.sleep_target_hrs,
+            weekly_workout_days=body.weekly_workout_days,
+        )
+        return {"profile": profile}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/wellness/conditions")
+async def list_wellness_conditions_endpoint(
+    status: Optional[str] = Query(default=None),
+    user_id: str = Depends(get_current_user_id),
+):
+    """List user-scoped health conditions."""
+    items = list_user_conditions(user_id=user_id, status=status)
+    return {"conditions": items, "count": len(items)}
+
+
+@app.post("/wellness/conditions", status_code=201)
+async def create_wellness_condition_endpoint(
+    body: ConditionCreateRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Add or update a user-scoped health condition (merges deterministic rules & MedlinePlus)."""
+    canonical = body.canonical_name
+    cond_key = body.condition_key
+    icd10 = body.icd10_code
+    tags = body.constraint_tags
+    mlp_summary = None
+    mlp_url = None
+    if tags is None or icd10 is None:
+        looked_up = lookup_health_condition_data(canonical)
+        if looked_up.get("needs_clarification"):
+            raise HTTPException(
+                status_code=400,
+                detail=looked_up.get("clarification_prompt") or "Condition term requires clarification",
+            )
+        canonical = looked_up.get("canonical_name") or canonical
+        cond_key = cond_key or looked_up.get("condition_key")
+        icd10 = icd10 or looked_up.get("icd10_code")
+        mlp_summary = looked_up.get("summary")
+        mlp_url = looked_up.get("source_url")
+        if tags is None:
+            tags = {
+                "nutrition_flags": looked_up.get("nutrition_flags") or [],
+                "fitness_flags": looked_up.get("fitness_flags") or [],
+                "aqi_sensitivity": looked_up.get("aqi_sensitivity") or "normal",
+                "high_risk_clinical": bool(looked_up.get("high_risk_clinical", False)),
+                "rules_version": looked_up.get("rules_version"),
+            }
+
+    try:
+        cond = create_or_update_user_condition(
+            user_id=user_id,
+            canonical_name=canonical,
+            condition_key=cond_key,
+            icd10_code=icd10,
+            status=body.status,
+            severity=body.severity,
+            notes=body.notes,
+            constraint_tags=tags,
+            medlineplus_summary=mlp_summary,
+            medlineplus_url=mlp_url,
+        )
+        return {"condition": cond}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.patch("/wellness/conditions/{condition_id}")
+async def patch_wellness_condition_endpoint(
+    condition_id: str,
+    body: ConditionUpdateRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Update or resolve a user-owned health condition."""
+    try:
+        updated = update_user_condition(
+            condition_id,
+            user_id=user_id,
+            status=body.status,
+            severity=body.severity,
+            notes=body.notes,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Condition not found")
+    return {"condition": updated}
+
+
+@app.delete("/wellness/conditions/{condition_id}")
+async def delete_wellness_condition_endpoint(
+    condition_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Delete a user-owned health condition."""
+    if parse_uuid(condition_id) is None:
+        raise HTTPException(status_code=400, detail="Invalid condition ID")
+    if not delete_user_condition(condition_id, user_id=user_id):
+        raise HTTPException(status_code=404, detail="Condition not found")
+    return {"deleted": True, "id": condition_id}
+
+
+@app.get("/wellness/metrics")
+async def list_wellness_metrics_endpoint(
+    metric_type: Optional[str] = Query(default=None),
+    days: int = Query(default=30, ge=1, le=365),
+    limit: int = Query(default=200, ge=1, le=500),
+    user_id: str = Depends(get_current_user_id),
+):
+    """List user-scoped health metrics."""
+    metrics = list_health_metrics(
+        user_id=user_id,
+        metric_type=metric_type,
+        days=days,
+        limit=limit,
+    )
+    return {"metrics": metrics, "count": len(metrics)}
+
+
+@app.post("/wellness/metrics", status_code=201)
+async def create_wellness_metric_endpoint(
+    body: HealthMetricCreateRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Create a normalized, user-scoped health metric."""
+    try:
+        metric = create_health_metric(
+            user_id=user_id,
+            metric_type=body.metric_type,
+            value=body.value,
+            unit=body.unit,
+            measurement_type=body.measurement_type,
+            sleep_start=body.sleep_start,
+            sleep_end=body.sleep_end,
+            wake_date=body.wake_date,
+            notes=body.notes,
+            source=body.source,
+            logged_at=body.logged_at,
+        )
+        return {"metric": metric}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/wellness/metrics/trend")
+async def wellness_metric_trend_endpoint(
+    metric_type: str = Query(default="weight"),
+    days: int = Query(default=30, ge=1, le=365),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Return daily aggregated trend series for a health metric."""
+    return get_health_metric_trend(user_id=user_id, metric_type=metric_type, days=days)
+
+
+@app.patch("/wellness/metrics/{metric_id}")
+async def patch_wellness_metric_endpoint(
+    metric_id: str,
+    body: HealthMetricUpdateRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Inline edit a user-owned health metric."""
+    try:
+        updated = update_health_metric(
+            metric_id,
+            user_id=user_id,
+            value=body.value,
+            unit=body.unit,
+            notes=body.notes,
+            logged_at=body.logged_at,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Health metric not found")
+    return {"metric": updated}
+
+
+@app.delete("/wellness/metrics/{metric_id}")
+async def delete_wellness_metric_endpoint(
+    metric_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Delete a user-owned health metric."""
+    if parse_uuid(metric_id) is None:
+        raise HTTPException(status_code=400, detail="Invalid metric ID")
+    if not delete_health_metric(metric_id, user_id=user_id):
+        raise HTTPException(status_code=404, detail="Health metric not found")
+    return {"deleted": True, "id": metric_id}
+
+
+@app.get("/wellness/workouts")
+async def list_wellness_workouts_endpoint(
+    days: int = Query(default=30, ge=1, le=365),
+    limit: int = Query(default=200, ge=1, le=500),
+    user_id: str = Depends(get_current_user_id),
+):
+    """List user-scoped workout sessions."""
+    workouts = list_workout_sessions(user_id=user_id, days=days, limit=limit)
+    return {"workouts": workouts, "count": len(workouts)}
+
+
+@app.post("/wellness/workouts", status_code=201)
+async def create_wellness_workout_endpoint(
+    body: WorkoutCreateRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Create a user-scoped workout session."""
+    calories = body.calories_burned
+    if calories is None:
+        weight_kg = get_latest_weight_kg(user_id=user_id)
+        if weight_kg is not None and weight_kg > 0:
+            met = lookup_activity_met(body.activity_type)
+            calories = round(met["gross_met"] * weight_kg * (max(1, body.duration_minutes) / 60.0))
+
+    try:
+        workout = create_workout_session(
+            user_id=user_id,
+            activity_type=body.activity_type,
+            duration_minutes=body.duration_minutes,
+            calories_burned=calories,
+            estimated_with_default_weight=False,
+            avg_heart_rate=body.avg_heart_rate,
+            max_heart_rate=body.max_heart_rate,
+            distance_km=body.distance_km,
+            distance_unit=body.distance_unit,
+            notes=body.notes,
+            source=body.source,
+            logged_at=body.logged_at,
+        )
+        return {"workout": workout}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/wellness/workouts/summary")
+async def wellness_workouts_summary_endpoint(
+    days: int = Query(default=30, ge=1, le=365),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Return workout stats and daily breakdown for charts and heatmap."""
+    return get_workout_summary(user_id=user_id, days=days)
+
+
+@app.patch("/wellness/workouts/{workout_id}")
+async def patch_wellness_workout_endpoint(
+    workout_id: str,
+    body: WorkoutUpdateRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Inline edit a user-owned workout session."""
+    try:
+        updated = update_workout_session(
+            workout_id,
+            user_id=user_id,
+            activity_type=body.activity_type,
+            duration_minutes=body.duration_minutes,
+            calories_burned=body.calories_burned,
+            distance_km=body.distance_km,
+            avg_heart_rate=body.avg_heart_rate,
+            notes=body.notes,
+            logged_at=body.logged_at,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Workout not found")
+    return {"workout": updated}
+
+
+@app.delete("/wellness/workouts/{workout_id}")
+async def delete_wellness_workout_endpoint(
+    workout_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Delete a user-owned workout session."""
+    if parse_uuid(workout_id) is None:
+        raise HTTPException(status_code=400, detail="Invalid workout ID")
+    if not delete_workout_session(workout_id, user_id=user_id):
+        raise HTTPException(status_code=404, detail="Workout not found")
+    return {"deleted": True, "id": workout_id}
+
+
+@app.get("/wellness/diet-plan")
+async def get_wellness_diet_plan_endpoint(user_id: str = Depends(get_current_user_id)):
+    """Return the user's active DietPlan and recent plan list."""
+    return {
+        "diet_plan": get_active_diet_plan(user_id=user_id),
+        "history": list_diet_plans(user_id=user_id, limit=10),
+    }
+
+
+@app.post("/wellness/diet-plan", status_code=201)
+async def create_wellness_diet_plan_endpoint(
+    body: DietPlanCreateRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Save a new active DietPlan enforcing the same allergen & clinical guardrails as the agent tool."""
+    if body.target_calories is not None and body.target_calories < 1000:
+        raise HTTPException(status_code=400, detail="Calorie target under 1000 kcal/day is unsafe.")
+
+    constraints = get_active_condition_constraints(user_id=user_id)
+    norm_goal = (body.goal or "").strip().lower()
+    is_restrictive = (
+        norm_goal in ("lose", "cut", "deficit", "restrictive", "weight_loss")
+        or (body.target_calories is not None and body.target_calories < 1500)
+    )
+    if constraints["high_risk_clinical"] and is_restrictive:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Restrictive diet plans require clinician/dietitian oversight when high-risk "
+                f"conditions are active: {', '.join(constraints['high_risk_conditions'])}"
+            ),
+        )
+
+    for meal in body.meals:
+        m_name = str(meal.get("meal_name") or "Meal")
+        ingredients = [str(i) for i in (meal.get("ingredients") or []) if str(i).strip()]
+        check = _validate_meal_ingredients_impl(meal=m_name, ingredients=ingredients, user_id=user_id)
+        if check["status"] == "unsafe":
+            raise HTTPException(
+                status_code=400,
+                detail=f"Allergen conflict in '{m_name}': {check['conflicts']}",
+            )
+
+    try:
+        plan = save_diet_plan(
+            user_id=user_id,
+            name=body.name,
+            goal=body.goal,
+            target_calories=body.target_calories,
+            target_protein_g=body.target_protein_g,
+            target_carbs_g=body.target_carbs_g,
+            target_fat_g=body.target_fat_g,
+            meals=body.meals,
+        )
+        return {"diet_plan": plan}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.patch("/wellness/diet-plan/{plan_id}")
+async def patch_wellness_diet_plan_endpoint(
+    plan_id: str,
+    body: DietPlanUpdateRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Inline edit or deactivate a user-owned DietPlan."""
+    try:
+        updated = update_diet_plan(
+            plan_id,
+            user_id=user_id,
+            name=body.name,
+            target_calories=body.target_calories,
+            target_protein_g=body.target_protein_g,
+            target_carbs_g=body.target_carbs_g,
+            target_fat_g=body.target_fat_g,
+            meals=body.meals,
+            is_active=body.is_active,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Diet plan not found")
+    return {"diet_plan": updated}
+
+
+@app.delete("/wellness/diet-plan/{plan_id}")
+async def delete_wellness_diet_plan_endpoint(
+    plan_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Delete a user-owned DietPlan."""
+    if parse_uuid(plan_id) is None:
+        raise HTTPException(status_code=400, detail="Invalid diet plan ID")
+    if not delete_diet_plan(plan_id, user_id=user_id):
+        raise HTTPException(status_code=404, detail="Diet plan not found")
+    return {"deleted": True, "id": plan_id}
+
+
+@app.get("/wellness/meals")
+async def list_wellness_meals_endpoint(
+    target_date: Optional[str] = Query(default=None),
+    days: Optional[int] = Query(default=7, ge=1, le=365),
+    limit: int = Query(default=200, ge=1, le=500),
+    user_id: str = Depends(get_current_user_id),
+):
+    """List user-scoped meal logs."""
+    meals = list_meal_logs(
+        user_id=user_id,
+        target_date=target_date,
+        days=days if target_date is None else None,
+        limit=limit,
+    )
+    return {"meals": meals, "count": len(meals)}
+
+
+@app.post("/wellness/meals", status_code=201)
+async def create_wellness_meal_endpoint(
+    body: MealLogCreateRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Quick-log a meal (validates allergens and attaches allergen_warning if conflicted)."""
+    ingredients = list(body.ingredients or [])
+    alg_check = _validate_meal_ingredients_impl(
+        meal=body.meal_name,
+        ingredients=ingredients or [body.meal_name],
+        user_id=user_id,
+    )
+    allergen_warning = alg_check["conflicts"] if alg_check["status"] == "unsafe" else None
+    meal, _ = create_meal_log(
+        user_id=user_id,
+        meal_name=body.meal_name,
+        meal_type=body.meal_type,
+        ingredients=ingredients,
+        calories=body.calories,
+        protein_g=body.protein_g,
+        carbs_g=body.carbs_g,
+        fat_g=body.fat_g,
+        fiber_g=body.fiber_g,
+        allergen_warning=allergen_warning,
+        calculation_id=body.calculation_id,
+        source=body.source,
+        logged_at=body.logged_at,
+    )
+    return {"meal": meal, "allergen_warning": allergen_warning}
+
+
+@app.patch("/wellness/meals/{meal_id}")
+async def patch_wellness_meal_endpoint(
+    meal_id: str,
+    body: MealLogUpdateRequest,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Inline edit a user-owned meal log."""
+    try:
+        updated = update_meal_log(
+            meal_id,
+            user_id=user_id,
+            meal_name=body.meal_name,
+            meal_type=body.meal_type,
+            calories=body.calories,
+            protein_g=body.protein_g,
+            carbs_g=body.carbs_g,
+            fat_g=body.fat_g,
+            fiber_g=body.fiber_g,
+            ingredients=body.ingredients,
+            logged_at=body.logged_at,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Meal log not found")
+    return {"meal": updated}
+
+
+@app.delete("/wellness/meals/{meal_id}")
+async def delete_wellness_meal_endpoint(
+    meal_id: str,
+    user_id: str = Depends(get_current_user_id),
+):
+    """Delete a user-owned meal log."""
+    if parse_uuid(meal_id) is None:
+        raise HTTPException(status_code=400, detail="Invalid meal ID")
+    if not delete_meal_log(meal_id, user_id=user_id):
+        raise HTTPException(status_code=404, detail="Meal log not found")
+    return {"deleted": True, "id": meal_id}
+
+
+@app.get("/wellness/nutrition/summary")
+async def wellness_nutrition_summary_endpoint(
+    target_date: Optional[str] = Query(default=None),
+    tz_name: Optional[str] = Query(default=None),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Return local-day macro totals vs active DietPlan targets."""
+    return get_nutrition_summary(user_id=user_id, target_date=target_date, tz_name=tz_name)

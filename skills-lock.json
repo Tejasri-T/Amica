@@ -7,6 +7,13 @@
       "source": "github/awesome-copilot",
       "sourceType": "github"
     },
+    "data-visualization": {
+      "commit": "93a4bd1e3f6d2fcdb8a826e036fe4a2c2fa006c6",
+      "computedHash": "2d313aa0dc3624db43c11139b10cb2e3e7a264fae1a687ad097d3d0a2fad016b",
+      "skillPath": "data/skills/data-visualization/SKILL.md",
+      "source": "anthropics/knowledge-work-plugins",
+      "sourceType": "github"
+    },
     "langgraph-workflow-development": {
       "commit": "8a2adbb01eb9fbaedb1088387f27e0a2b0d99815",
       "computedHash": "e514120ac2740c0b5eddfbe7c806711b1b83b66b2cf297c01829a08aabffd02b",

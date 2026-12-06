@@ -112,7 +112,7 @@ class TestPlannedPromptInjection(unittest.TestCase):
         self.assertIn("CURRENT EXECUTION PLAN (workflow_mode=planned):", planned_prompt)
         self.assertIn("- [completed] step_1: Check 3pm deadline", planned_prompt)
         self.assertIn("- [pending] step_2: Suggest dinner", planned_prompt)
-        self.assertIn("pending` -> `completed`", planned_prompt)
+        self.assertIn("'pending' to 'completed'", planned_prompt)
         self.assertIn("activate_skill", planned_prompt)
         self.assertIn("never re-run completed write operations", planned_prompt)
 

@@ -78,7 +78,7 @@ class TestSkillRegistryMetadata(unittest.TestCase):
     def test_registry_contains_expected_skills_and_metadata(self) -> None:
         self.assertEqual(
             set(skills.SKILL_REGISTRY.keys()),
-            {"tasks", "memory", "lifestyle", "nutrition", "planner"},
+            {"tasks", "memory", "lifestyle", "nutrition", "fitness", "wellbeing", "planner"},
         )
         for name, skill in skills.SKILL_REGISTRY.items():
             self.assertEqual(skill["name"], name)
@@ -454,7 +454,15 @@ class TestHelpersAndWeatherFallback(unittest.TestCase):
         nutrition_tools = skills.get_tools_for_skills(["nutrition"])
         self.assertEqual(
             [t.name for t in nutrition_tools],
-            ["validate_meal_ingredients"],
+            [
+                "lookup_food_nutrition",
+                "calculate_meal_nutrition",
+                "validate_meal_ingredients",
+                "calculate_nutrition_targets",
+                "save_diet_plan",
+                "log_meal",
+                "get_nutrition_summary",
+            ],
         )
 
         deduped = skills.get_tools_for_skills(

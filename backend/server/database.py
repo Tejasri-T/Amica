@@ -15,17 +15,20 @@ import re
 import uuid
 from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta, timezone
-from typing import Optional
+from typing import Any, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Column,
     Date,
     DateTime,
     Enum as SAEnum,
+    Float,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
@@ -261,6 +264,313 @@ class LLMRouterPreference(Base):
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
 
+class User(Base):
+    """User anchor table for cascading user-scoped wellness ownership."""
+
+    __tablename__ = "users"
+
+    id = Column(String(120), primary_key=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class UserHealthProfile(Base):
+    """One-per-user physical health profile, preferences, allergies, and targets."""
+
+    __tablename__ = "user_health_profiles"
+
+    id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(
+        String(120),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    age = Column(Integer, nullable=True)
+    sex = Column(String(20), nullable=True)
+    height_cm = Column(Float, nullable=True)
+    activity_level = Column(String(30), nullable=True)
+    goal = Column(String(30), nullable=True)
+    dietary_preferences = Column(Text, nullable=False, default="[]")
+    allergies = Column(Text, nullable=False, default="[]")
+    water_target_ml = Column(Integer, nullable=True)
+    sleep_target_hrs = Column(Float, nullable=True)
+    weekly_workout_days = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": str(self.id),
+            "user_id": self.user_id,
+            "age": self.age,
+            "sex": self.sex,
+            "height_cm": self.height_cm,
+            "activity_level": self.activity_level,
+            "goal": self.goal,
+            "dietary_preferences": _safe_json_loads(self.dietary_preferences, []),
+            "allergies": _safe_json_loads(self.allergies, []),
+            "water_target_ml": self.water_target_ml,
+            "sleep_target_hrs": self.sleep_target_hrs,
+            "weekly_workout_days": self.weekly_workout_days,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class UserCondition(Base):
+    """User-scoped physical health condition with deterministic rules and MedlinePlus refs."""
+
+    __tablename__ = "user_conditions"
+    __table_args__ = (
+        Index("ix_user_conditions_user_status", "user_id", "status"),
+        Index("ix_user_conditions_user_updated", "user_id", "updated_at"),
+    )
+
+    id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(
+        String(120),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    canonical_name = Column(String(150), nullable=False)
+    condition_key = Column(String(100), nullable=True)
+    icd10_code = Column(String(30), nullable=True)
+    status = Column(String(20), nullable=False, default="active")
+    severity = Column(String(30), nullable=True)
+    notes = Column(Text, nullable=True)
+    constraint_tags = Column(Text, nullable=False, default="{}")
+    medlineplus_summary = Column(Text, nullable=True)
+    medlineplus_url = Column(String(500), nullable=True)
+    cached_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": str(self.id),
+            "user_id": self.user_id,
+            "canonical_name": self.canonical_name,
+            "condition_key": self.condition_key,
+            "icd10_code": self.icd10_code,
+            "status": self.status,
+            "severity": self.severity,
+            "notes": self.notes,
+            "constraint_tags": _safe_json_loads(self.constraint_tags, {}),
+            "medlineplus_summary": self.medlineplus_summary,
+            "medlineplus_url": self.medlineplus_url,
+            "cached_at": self.cached_at.isoformat() if self.cached_at else None,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class HealthMetric(Base):
+    """User-scoped canonical health metrics (weight, sleep, hydration, steps, check-ins)."""
+
+    __tablename__ = "health_metrics"
+    __table_args__ = (
+        Index("ix_health_metrics_user_logged_at", "user_id", "logged_at"),
+        Index("ix_health_metrics_user_type_logged", "user_id", "metric_type", "logged_at"),
+    )
+
+    id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(
+        String(120),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    metric_type = Column(String(50), nullable=False)
+    value = Column(Float, nullable=False)
+    unit = Column(String(20), nullable=False)
+    measurement_type = Column(String(20), nullable=False, default="point")
+    sleep_start = Column(DateTime, nullable=True)
+    sleep_end = Column(DateTime, nullable=True)
+    wake_date = Column(Date, nullable=True)
+    notes = Column(Text, nullable=True)
+    source = Column(String(30), nullable=False, default="chat")
+    logged_at = Column(DateTime, nullable=False, default=utcnow)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": str(self.id),
+            "user_id": self.user_id,
+            "metric_type": self.metric_type,
+            "value": self.value,
+            "unit": self.unit,
+            "measurement_type": self.measurement_type,
+            "sleep_start": self.sleep_start.isoformat() if self.sleep_start else None,
+            "sleep_end": self.sleep_end.isoformat() if self.sleep_end else None,
+            "wake_date": self.wake_date.isoformat() if self.wake_date else None,
+            "notes": self.notes,
+            "source": self.source,
+            "logged_at": self.logged_at.isoformat() if self.logged_at else None,
+        }
+
+
+class WorkoutSession(Base):
+    """User-scoped workout session log."""
+
+    __tablename__ = "workout_sessions"
+    __table_args__ = (
+        Index("ix_workout_sessions_user_logged_at", "user_id", "logged_at"),
+    )
+
+    id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(
+        String(120),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    activity_type = Column(String(60), nullable=False)
+    duration_minutes = Column(Integer, nullable=False)
+    calories_burned = Column(Integer, nullable=True)
+    estimated_with_default_weight = Column(Boolean, nullable=False, default=False)
+    avg_heart_rate = Column(Integer, nullable=True)
+    max_heart_rate = Column(Integer, nullable=True)
+    distance_km = Column(Float, nullable=True)
+    notes = Column(Text, nullable=True)
+    source = Column(String(30), nullable=False, default="chat")
+    logged_at = Column(DateTime, nullable=False, default=utcnow)
+    ended_at = Column(DateTime, nullable=True)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": str(self.id),
+            "user_id": self.user_id,
+            "activity_type": self.activity_type,
+            "duration_minutes": self.duration_minutes,
+            "calories_burned": self.calories_burned,
+            "estimated_with_default_weight": bool(self.estimated_with_default_weight),
+            "avg_heart_rate": self.avg_heart_rate,
+            "max_heart_rate": self.max_heart_rate,
+            "distance_km": self.distance_km,
+            "notes": self.notes,
+            "source": self.source,
+            "logged_at": self.logged_at.isoformat() if self.logged_at else None,
+            "ended_at": self.ended_at.isoformat() if self.ended_at else None,
+        }
+
+
+class DietPlan(Base):
+    """User-scoped daily meal template and macro targets (single active plan per user)."""
+
+    __tablename__ = "diet_plans"
+    __table_args__ = (
+        Index("ix_diet_plans_user_active_created", "user_id", "is_active", "created_at"),
+    )
+
+    id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(
+        String(120),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    name = Column(String(120), nullable=False)
+    goal = Column(String(30), nullable=True)
+    target_calories = Column(Integer, nullable=True)
+    target_protein_g = Column(Integer, nullable=True)
+    target_carbs_g = Column(Integer, nullable=True)
+    target_fat_g = Column(Integer, nullable=True)
+    meals_json = Column(Text, nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True)
+    active_from = Column(Date, nullable=False)
+    active_until = Column(Date, nullable=True)
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": str(self.id),
+            "user_id": self.user_id,
+            "name": self.name,
+            "goal": self.goal,
+            "target_calories": self.target_calories,
+            "target_protein_g": self.target_protein_g,
+            "target_carbs_g": self.target_carbs_g,
+            "target_fat_g": self.target_fat_g,
+            "meals": _safe_json_loads(self.meals_json, []),
+            "is_active": bool(self.is_active),
+            "active_from": self.active_from.isoformat() if self.active_from else None,
+            "active_until": self.active_until.isoformat() if self.active_until else None,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class MealLog(Base):
+    """User-scoped consumed meal log."""
+
+    __tablename__ = "meal_logs"
+    __table_args__ = (
+        Index("ix_meal_logs_user_logged_at", "user_id", "logged_at"),
+    )
+
+    id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(
+        String(120),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    meal_name = Column(String(150), nullable=False)
+    meal_type = Column(String(30), nullable=False, default="snack")
+    ingredients_json = Column(Text, nullable=True)
+    calories = Column(Integer, nullable=False, default=0)
+    protein_g = Column(Float, nullable=False, default=0.0)
+    carbs_g = Column(Float, nullable=False, default=0.0)
+    fat_g = Column(Float, nullable=False, default=0.0)
+    fiber_g = Column(Float, nullable=False, default=0.0)
+    allergen_warning = Column(Text, nullable=True)
+    calculation_id = Column(String(80), nullable=True)
+    source = Column(String(30), nullable=False, default="chat")
+    logged_at = Column(DateTime, nullable=False, default=utcnow)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": str(self.id),
+            "user_id": self.user_id,
+            "meal_name": self.meal_name,
+            "meal_type": self.meal_type,
+            "ingredients": _safe_json_loads(self.ingredients_json, []),
+            "calories": self.calories,
+            "protein_g": self.protein_g,
+            "carbs_g": self.carbs_g,
+            "fat_g": self.fat_g,
+            "fiber_g": self.fiber_g,
+            "allergen_warning": _safe_json_loads(self.allergen_warning, None),
+            "calculation_id": self.calculation_id,
+            "source": self.source,
+            "logged_at": self.logged_at.isoformat() if self.logged_at else None,
+        }
+
+
+class MealCalculationDraft(Base):
+    """User-scoped, expiring, idempotent meal calculation draft."""
+
+    __tablename__ = "meal_calculation_drafts"
+    __table_args__ = (
+        Index("ix_meal_calc_drafts_user_expires", "user_id", "expires_at"),
+    )
+
+    id = Column(String(64), primary_key=True)
+    user_id = Column(
+        String(120),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    payload_json = Column(Text, nullable=False)
+    logged_meal_id = Column(Uuid(as_uuid=True), nullable=True)
+    expires_at = Column(DateTime, nullable=False)
+    created_at = Column(DateTime, default=utcnow)
+
+
 # ---------------------------------------------------------------------------
 # Database Initialization & Session Context
 # ---------------------------------------------------------------------------
@@ -269,7 +579,28 @@ def init_db() -> None:
     Base.metadata.create_all(bind=engine)
     _migrate_duration_column_if_needed()
     _migrate_task_phase_c_columns()
+    _seed_existing_users()
     print("[OK] Database tables created/verified.")
+
+
+def _seed_existing_users() -> None:
+    """Idempotently populate users anchor rows for default_user and existing memory owners."""
+    try:
+        with get_db_session() as session:
+            user_ids = {"default_user"}
+            rows = session.query(UserMemory.user_id).distinct().all()
+            for (uid,) in rows:
+                clean_uid = (uid or "").strip()
+                if clean_uid:
+                    user_ids.add(clean_uid)
+            existing = {
+                uid for (uid,) in session.query(User.id).filter(User.id.in_(user_ids)).all()
+            }
+            for uid in sorted(user_ids):
+                if uid not in existing:
+                    session.add(User(id=uid))
+    except Exception:
+        pass
 
 
 def _migrate_task_phase_c_columns() -> None:
@@ -1729,3 +2060,1860 @@ def clear_llm_router_preferences() -> None:
     """Delete all persisted LLM router preferences."""
     with get_db_session() as session:
         session.query(LLMRouterPreference).delete()
+
+
+# ---------------------------------------------------------------------------
+# Wellness Utilities: JSON, Timezone Boundaries, Units & Region Resolution
+# ---------------------------------------------------------------------------
+def _safe_json_loads(raw: Optional[str], default: Any) -> Any:
+    """Parse JSON safely, returning `default` on empty or malformed values."""
+    if not raw or not isinstance(raw, str):
+        return default
+    try:
+        return json.loads(raw)
+    except Exception:
+        return default
+
+
+def _scope_user_id(user_id: Optional[str]) -> str:
+    return (user_id or "default_user").strip() or "default_user"
+
+
+def _ensure_user_exists(session: Session, user_id: str) -> str:
+    """Ensure the anchor User row exists so foreign-keyed inserts succeed in tests and live DB."""
+    scoped = _scope_user_id(user_id)
+    if session.get(User, scoped) is None:
+        session.add(User(id=scoped))
+        session.flush()
+    return scoped
+
+
+def get_local_day_bounds(
+    tz_name: Optional[str] = None,
+    target_date: Optional[date | str] = None,
+    user_id: str = "default_user",
+    now_utc: Optional[datetime] = None,
+) -> tuple[datetime, datetime, date, str]:
+    """Return (start_utc_naive, end_utc_naive, local_date, resolved_tz_name) for a local calendar day."""
+    tz, resolved_tz_name = resolve_timezone(tz_name=tz_name, user_id=_scope_user_id(user_id))
+    if isinstance(target_date, str):
+        local_date = parse_due_date(target_date.strip()) or datetime.now(timezone.utc).astimezone(tz).date()
+    elif isinstance(target_date, date):
+        local_date = target_date
+    else:
+        now_aware = now_utc or datetime.now(timezone.utc)
+        if now_aware.tzinfo is None:
+            now_aware = now_aware.replace(tzinfo=timezone.utc)
+        local_date = now_aware.astimezone(tz).date()
+
+    start_local = datetime.combine(local_date, time.min, tzinfo=tz)
+    end_local = start_local + timedelta(days=1)
+    start_utc = start_local.astimezone(timezone.utc).replace(tzinfo=None)
+    end_utc = end_local.astimezone(timezone.utc).replace(tzinfo=None)
+    return start_utc, end_utc, local_date, resolved_tz_name
+
+
+def parse_logged_at(
+    value: Optional[datetime | str] = None,
+    *,
+    tz_name: Optional[str] = None,
+    user_id: str = "default_user",
+) -> datetime:
+    """Parse an ISO timestamp or YYYY-MM-DD into naive UTC for storage."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return utcnow()
+    if isinstance(value, datetime):
+        if value.tzinfo is not None:
+            return value.astimezone(timezone.utc).replace(tzinfo=None)
+        tz, _ = resolve_timezone(tz_name=tz_name, user_id=_scope_user_id(user_id))
+        return value.replace(tzinfo=tz).astimezone(timezone.utc).replace(tzinfo=None)
+
+    raw = str(value).strip()
+    tz, _ = resolve_timezone(tz_name=tz_name, user_id=_scope_user_id(user_id))
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw):
+        parsed_date = datetime.strptime(raw, "%Y-%m-%d").date()
+        local_dt = datetime.combine(parsed_date, time(12, 0), tzinfo=tz)
+        return local_dt.astimezone(timezone.utc).replace(tzinfo=None)
+
+    normalized_iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    parsed_dt = datetime.fromisoformat(normalized_iso)
+    if parsed_dt.tzinfo is None:
+        parsed_dt = parsed_dt.replace(tzinfo=tz)
+    return parsed_dt.astimezone(timezone.utc).replace(tzinfo=None)
+
+
+def _utc_naive_to_local_date(dt: datetime, tz: ZoneInfo) -> date:
+    """Convert a naive UTC datetime to a local calendar date in `tz`."""
+    aware = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt
+    return aware.astimezone(tz).date()
+
+
+CANONICAL_METRIC_UNITS: dict[str, str] = {
+    "weight": "kg",
+    "body_fat": "%",
+    "hr_resting": "bpm",
+    "sleep_hours": "hrs",
+    "sleep_quality": "score",
+    "water_ml": "ml",
+    "steps": "steps",
+    "distance": "km",
+    "energy_score": "score",
+    "fatigue_score": "score",
+    "soreness_score": "score",
+}
+
+METRIC_AGGREGATION_MODE: dict[str, str] = {
+    "weight": "latest",
+    "body_fat": "latest",
+    "hr_resting": "latest",
+    "energy_score": "latest",
+    "fatigue_score": "latest",
+    "soreness_score": "latest",
+    "sleep_quality": "latest",
+    "water_ml": "sum",
+    "sleep_hours": "sum_wake_date",
+    "steps": "steps_hybrid",
+    "distance": "sum",
+}
+
+ALLOWED_METRIC_MEASUREMENT_TYPES = frozenset({"point", "cumulative", "incremental"})
+
+
+def normalize_distance_to_km(value: float, unit: Optional[str] = "km") -> float:
+    """Normalize distance values (`mi`, `m`, `km`) to canonical kilometers."""
+    raw_unit = (unit or "km").strip().lower()
+    if raw_unit in ("mi", "mile", "miles"):
+        return round(float(value) * 1.609344, 3)
+    if raw_unit in ("m", "meter", "meters", "metre", "metres"):
+        return round(float(value) / 1000.0, 3)
+    return round(float(value), 3)
+
+
+def normalize_metric_unit(
+    metric_type: str,
+    value: float,
+    unit: Optional[str] = None,
+) -> tuple[float, str]:
+    """Normalize incoming metric values/units into canonical metric storage units."""
+    mtype = (metric_type or "").strip().lower()
+    raw_unit = (unit or "").strip().lower()
+    val = float(value)
+
+    if mtype == "weight" or raw_unit in ("lbs", "lb", "pound", "pounds", "kg", "kgs", "kilogram", "kilograms"):
+        if raw_unit in ("lbs", "lb", "pound", "pounds"):
+            return round(val * 0.45359237, 2), "kg"
+        return round(val, 2), "kg"
+
+    if mtype == "distance" or raw_unit in ("mi", "mile", "miles"):
+        return normalize_distance_to_km(val, raw_unit or "km"), "km"
+
+    if mtype == "water_ml" or raw_unit in ("ml", "l", "liter", "liters", "litre", "litres", "fl oz", "fl_oz", "oz", "cup", "cups"):
+        if raw_unit in ("l", "liter", "liters", "litre", "litres"):
+            return round(val * 1000.0, 1), "ml"
+        if raw_unit in ("fl oz", "fl_oz", "oz"):
+            return round(val * 29.5735296, 1), "ml"
+        if raw_unit in ("cup", "cups"):
+            return round(val * 240.0, 1), "ml"
+        return round(val, 1), "ml"
+
+    if mtype == "sleep_hours":
+        if raw_unit in ("min", "mins", "minute", "minutes"):
+            return round(val / 60.0, 2), "hrs"
+        return round(val, 2), "hrs"
+
+    canonical_unit = CANONICAL_METRIC_UNITS.get(mtype)
+    if canonical_unit:
+        return round(val, 2), canonical_unit
+    return round(val, 2), (raw_unit or "unit")
+
+
+_COUNTRY_METADATA: dict[str, dict[str, str]] = {
+    "IN": {"country_name": "India", "off_country_tag": "india", "cuisine_region": "indian"},
+    "US": {"country_name": "United States", "off_country_tag": "united-states", "cuisine_region": "american"},
+    "GB": {"country_name": "United Kingdom", "off_country_tag": "united-kingdom", "cuisine_region": "british"},
+    "CA": {"country_name": "Canada", "off_country_tag": "canada", "cuisine_region": "north_american"},
+    "AU": {"country_name": "Australia", "off_country_tag": "australia", "cuisine_region": "australian"},
+    "SG": {"country_name": "Singapore", "off_country_tag": "singapore", "cuisine_region": "southeast_asian"},
+    "DE": {"country_name": "Germany", "off_country_tag": "germany", "cuisine_region": "european"},
+    "FR": {"country_name": "France", "off_country_tag": "france", "cuisine_region": "french"},
+    "JP": {"country_name": "Japan", "off_country_tag": "japan", "cuisine_region": "japanese"},
+}
+
+_COUNTRY_ALIASES: dict[str, str] = {
+    "india": "IN",
+    "in": "IN",
+    "bharat": "IN",
+    "united states": "US",
+    "united states of america": "US",
+    "usa": "US",
+    "us": "US",
+    "united kingdom": "GB",
+    "uk": "GB",
+    "gb": "GB",
+    "great britain": "GB",
+    "england": "GB",
+    "canada": "CA",
+    "ca": "CA",
+    "australia": "AU",
+    "au": "AU",
+    "singapore": "SG",
+    "sg": "SG",
+    "germany": "DE",
+    "de": "DE",
+    "france": "FR",
+    "fr": "FR",
+    "japan": "JP",
+    "jp": "JP",
+}
+
+_KNOWN_CITY_COUNTRIES: dict[str, str] = {
+    "bengaluru": "IN",
+    "bangalore": "IN",
+    "mumbai": "IN",
+    "bombay": "IN",
+    "delhi": "IN",
+    "new delhi": "IN",
+    "hyderabad": "IN",
+    "chennai": "IN",
+    "madras": "IN",
+    "pune": "IN",
+    "kolkata": "IN",
+    "calcutta": "IN",
+    "ahmedabad": "IN",
+    "jaipur": "IN",
+    "kochi": "IN",
+    "chandigarh": "IN",
+    "london": "GB",
+    "manchester": "GB",
+    "new york": "US",
+    "nyc": "US",
+    "san francisco": "US",
+    "seattle": "US",
+    "chicago": "US",
+    "boston": "US",
+    "austin": "US",
+    "los angeles": "US",
+    "toronto": "CA",
+    "vancouver": "CA",
+    "sydney": "AU",
+    "melbourne": "AU",
+    "singapore": "SG",
+    "tokyo": "JP",
+    "paris": "FR",
+    "berlin": "DE",
+}
+
+_TZ_COUNTRY_MAP: dict[str, str] = {
+    "Asia/Kolkata": "IN",
+    "Asia/Calcutta": "IN",
+    "America/New_York": "US",
+    "America/Chicago": "US",
+    "America/Denver": "US",
+    "America/Los_Angeles": "US",
+    "Europe/London": "GB",
+    "America/Toronto": "CA",
+    "America/Vancouver": "CA",
+    "Australia/Sydney": "AU",
+    "Australia/Melbourne": "AU",
+    "Asia/Singapore": "SG",
+    "Asia/Tokyo": "JP",
+    "Europe/Paris": "FR",
+    "Europe/Berlin": "DE",
+}
+
+_LOCATION_PREFIX_RE = re.compile(
+    r"^\s*(?:lives?\s+in|based\s+in|located\s+in|resides?\s+in|from|city\s*:|country\s*:|location\s*:)\s*",
+    re.IGNORECASE,
+)
+
+
+def _clean_location_text(raw: str) -> str:
+    cleaned = _LOCATION_PREFIX_RE.sub("", (raw or "").strip())
+    return cleaned.strip(" .")
+
+
+def _lookup_country_code(country_text: Optional[str]) -> Optional[str]:
+    if not country_text:
+        return None
+    norm = re.sub(r"\s+", " ", country_text.strip().lower()).strip(" .")
+    return _COUNTRY_ALIASES.get(norm)
+
+
+def resolve_user_region(
+    user_id: str = "default_user",
+    tz_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Resolve user's region with explicit priority and `location_confidence` without guessing cities."""
+    scoped_user_id = _scope_user_id(user_id)
+    memories = list_memories(limit=200, user_id=scoped_user_id)
+
+    raw_city: Optional[str] = None
+    raw_country: Optional[str] = None
+    explicit_tz_mem: Optional[str] = None
+
+    for mem in memories:
+        key = (mem.get("key") or "").strip().lower()
+        content = (mem.get("content") or "").strip()
+        if not content:
+            continue
+
+        if key in ("timezone", "user_timezone", "time_zone"):
+            if explicit_tz_mem is None:
+                explicit_tz_mem = content
+            continue
+
+        if key in ("location_city", "city", "home_city", "user_city", "location", "user_location"):
+            cleaned = _clean_location_text(content)
+            if not cleaned:
+                continue
+            if "," in cleaned:
+                parts = [p.strip() for p in cleaned.split(",") if p.strip()]
+                if len(parts) >= 2:
+                    possible_country = _lookup_country_code(parts[-1])
+                    if possible_country or raw_country is None:
+                        raw_city = raw_city or parts[0]
+                        raw_country = raw_country or parts[-1]
+                        continue
+            maybe_country_only = _lookup_country_code(cleaned)
+            if key in ("location", "user_location") and maybe_country_only:
+                raw_country = raw_country or cleaned
+            elif raw_city is None:
+                raw_city = cleaned
+        elif key in ("location_country", "country", "user_country"):
+            cleaned = _clean_location_text(content)
+            if cleaned and raw_country is None:
+                raw_country = cleaned
+
+    _, resolved_tz_name = resolve_timezone(tz_name=tz_name, user_id=scoped_user_id)
+
+    city: Optional[str] = None
+    country_code: Optional[str] = None
+    country_name: Optional[str] = None
+    off_country_tag: Optional[str] = None
+    cuisine_region = "general"
+    location_confidence = "unknown"
+
+    if raw_city and raw_country:
+        city = raw_city
+        country_code = _lookup_country_code(raw_country)
+        if country_code and country_code in _COUNTRY_METADATA:
+            meta = _COUNTRY_METADATA[country_code]
+            country_name = meta["country_name"]
+            off_country_tag = meta["off_country_tag"]
+            cuisine_region = meta["cuisine_region"]
+        else:
+            country_name = raw_country
+            off_country_tag = raw_country.lower().replace(" ", "-")
+        location_confidence = "explicit"
+    elif raw_country and not raw_city:
+        country_code = _lookup_country_code(raw_country)
+        if country_code and country_code in _COUNTRY_METADATA:
+            meta = _COUNTRY_METADATA[country_code]
+            country_name = meta["country_name"]
+            off_country_tag = meta["off_country_tag"]
+            cuisine_region = meta["cuisine_region"]
+        else:
+            country_name = raw_country
+            off_country_tag = raw_country.lower().replace(" ", "-")
+        location_confidence = "explicit_country_only"
+    elif raw_city and not raw_country:
+        city = raw_city
+        inferred_code = _KNOWN_CITY_COUNTRIES.get(raw_city.strip().lower())
+        if inferred_code and inferred_code in _COUNTRY_METADATA:
+            country_code = inferred_code
+            meta = _COUNTRY_METADATA[inferred_code]
+            country_name = meta["country_name"]
+            off_country_tag = meta["off_country_tag"]
+            cuisine_region = meta["cuisine_region"]
+        location_confidence = "geocoded"
+    else:
+        # Timezone weak country fallback ONLY when explicitly stored or passed, never inventing a city
+        tz_source = (tz_name or explicit_tz_mem or "").strip()
+        tz_country_code = _TZ_COUNTRY_MAP.get(tz_source)
+        if tz_country_code and tz_country_code in _COUNTRY_METADATA:
+            country_code = tz_country_code
+            meta = _COUNTRY_METADATA[tz_country_code]
+            country_name = meta["country_name"]
+            off_country_tag = meta["off_country_tag"]
+            cuisine_region = meta["cuisine_region"]
+            location_confidence = "timezone_fallback"
+
+    return {
+        "city": city,
+        "country_code": country_code,
+        "country_name": country_name,
+        "off_country_tag": off_country_tag,
+        "timezone": resolved_tz_name,
+        "cuisine_region": cuisine_region,
+        "unit_system": "metric",
+        "location_confidence": location_confidence,
+    }
+
+
+def get_wellness_context_summary(user_id: str = "default_user") -> str:
+    """
+    Build Level 1 compact, non-sensitive wellness context for prompt injection.
+    Omits vitals, weights, macros, workouts, and condition specifics (retrieved on demand as Level 2).
+    """
+    scoped_user_id = _scope_user_id(user_id)
+    region = resolve_user_region(user_id=scoped_user_id)
+
+    with get_db_session() as session:
+        profile = (
+            session.query(UserHealthProfile)
+            .filter(UserHealthProfile.user_id == scoped_user_id)
+            .first()
+        )
+        active_cond_count = (
+            session.query(UserCondition)
+            .filter(
+                and_(
+                    UserCondition.user_id == scoped_user_id,
+                    UserCondition.status == "active",
+                )
+            )
+            .count()
+        )
+        has_profile = profile is not None
+        dietary_prefs: list[str] = []
+        if profile is not None:
+            raw_prefs = _safe_json_loads(profile.dietary_preferences, [])
+            if isinstance(raw_prefs, list):
+                dietary_prefs = [str(p).strip() for p in raw_prefs if str(p).strip()]
+
+    region_parts = [p for p in (region.get("city"), region.get("country_name")) if p]
+    region_label = ", ".join(region_parts) if region_parts else "unknown"
+    prefs_label = ", ".join(dietary_prefs) if dietary_prefs else "none"
+    has_conditions = active_cond_count > 0
+
+    return (
+        "Wellness Profile (Level 1 Summary):\n"
+        f"- Region: {region_label} (location_confidence={region['location_confidence']}, "
+        f"timezone={region['timezone']})\n"
+        "- Units: metric (kg, km, g, ml, kcal)\n"
+        f"- Profile flags: has_health_profile={str(has_profile).lower()}, "
+        f"dietary_preferences={prefs_label}, "
+        f"has_active_conditions={str(has_conditions).lower()} (active_count={active_cond_count})"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Shared Wellness Service Functions (User-Scoped CRUD & Aggregation)
+# ---------------------------------------------------------------------------
+def get_health_profile(user_id: str = "default_user") -> Optional[dict[str, Any]]:
+    """Return the user's UserHealthProfile dict, or None if not created yet."""
+    scoped_user_id = _scope_user_id(user_id)
+    with get_db_session() as session:
+        row = (
+            session.query(UserHealthProfile)
+            .filter(UserHealthProfile.user_id == scoped_user_id)
+            .first()
+        )
+        return row.to_dict() if row else None
+
+
+def upsert_health_profile(
+    user_id: str = "default_user",
+    *,
+    age: Optional[int] = None,
+    sex: Optional[str] = None,
+    height_cm: Optional[float] = None,
+    activity_level: Optional[str] = None,
+    goal: Optional[str] = None,
+    dietary_preferences: Optional[list[str]] = None,
+    allergies: Optional[list[str]] = None,
+    water_target_ml: Optional[int] = None,
+    sleep_target_hrs: Optional[float] = None,
+    weekly_workout_days: Optional[int] = None,
+) -> dict[str, Any]:
+    """Create or update the single UserHealthProfile for `user_id`."""
+    scoped_user_id = _scope_user_id(user_id)
+    if goal is not None and goal.strip():
+        norm_goal = goal.strip().lower()
+        if norm_goal not in ("lose", "maintain", "gain"):
+            raise ValueError("goal must be one of 'lose', 'maintain', or 'gain'.")
+    else:
+        norm_goal = None
+
+    with get_db_session() as session:
+        _ensure_user_exists(session, scoped_user_id)
+        profile = (
+            session.query(UserHealthProfile)
+            .filter(UserHealthProfile.user_id == scoped_user_id)
+            .first()
+        )
+        if profile is None:
+            profile = UserHealthProfile(user_id=scoped_user_id)
+            session.add(profile)
+
+        if age is not None:
+            profile.age = int(age)
+        if sex is not None and sex.strip():
+            profile.sex = sex.strip().lower()
+        if height_cm is not None:
+            profile.height_cm = float(height_cm)
+        if activity_level is not None and activity_level.strip():
+            profile.activity_level = activity_level.strip().lower()
+        if norm_goal is not None:
+            profile.goal = norm_goal
+        if dietary_preferences is not None:
+            cleaned_prefs = [str(p).strip().lower() for p in dietary_preferences if str(p).strip()]
+            profile.dietary_preferences = json.dumps(cleaned_prefs)
+        if allergies is not None:
+            cleaned_allergies = [str(a).strip().lower() for a in allergies if str(a).strip()]
+            profile.allergies = json.dumps(cleaned_allergies)
+        if water_target_ml is not None:
+            profile.water_target_ml = max(250, int(water_target_ml))
+        if sleep_target_hrs is not None:
+            profile.sleep_target_hrs = max(3.0, min(16.0, float(sleep_target_hrs)))
+        if weekly_workout_days is not None:
+            profile.weekly_workout_days = max(0, min(7, int(weekly_workout_days)))
+
+        profile.updated_at = utcnow()
+        session.flush()
+        return profile.to_dict()
+
+
+def list_user_conditions(
+    user_id: str = "default_user",
+    status: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """List user-scoped health conditions."""
+    scoped_user_id = _scope_user_id(user_id)
+    with get_db_session() as session:
+        q = session.query(UserCondition).filter(UserCondition.user_id == scoped_user_id)
+        if status and status.strip():
+            q = q.filter(UserCondition.status == status.strip().lower())
+        rows = q.order_by(UserCondition.updated_at.desc(), UserCondition.created_at.desc()).all()
+        return [r.to_dict() for r in rows]
+
+
+def create_or_update_user_condition(
+    user_id: str = "default_user",
+    *,
+    canonical_name: str,
+    condition_key: Optional[str] = None,
+    icd10_code: Optional[str] = None,
+    status: str = "active",
+    severity: Optional[str] = None,
+    notes: Optional[str] = None,
+    constraint_tags: Optional[dict[str, Any]] = None,
+    medlineplus_summary: Optional[str] = None,
+    medlineplus_url: Optional[str] = None,
+) -> dict[str, Any]:
+    """Upsert a user-scoped UserCondition by (user_id, canonical_name/condition_key)."""
+    scoped_user_id = _scope_user_id(user_id)
+    clean_name = (canonical_name or "").strip()
+    if not clean_name:
+        raise ValueError("canonical_name cannot be empty.")
+    norm_status = (status or "active").strip().lower()
+    if norm_status not in ("active", "resolved"):
+        raise ValueError("status must be 'active' or 'resolved'.")
+
+    with get_db_session() as session:
+        _ensure_user_exists(session, scoped_user_id)
+        q = session.query(UserCondition).filter(UserCondition.user_id == scoped_user_id)
+        existing = None
+        if condition_key and condition_key.strip():
+            existing = q.filter(UserCondition.condition_key == condition_key.strip().lower()).first()
+        if existing is None:
+            existing = q.filter(UserCondition.canonical_name.ilike(clean_name)).first()
+
+        now = utcnow()
+        if existing is None:
+            existing = UserCondition(
+                user_id=scoped_user_id,
+                canonical_name=clean_name,
+                condition_key=condition_key.strip().lower() if condition_key else None,
+                icd10_code=icd10_code,
+                status=norm_status,
+                severity=severity,
+                notes=notes,
+                constraint_tags=json.dumps(constraint_tags or {}),
+                medlineplus_summary=medlineplus_summary,
+                medlineplus_url=medlineplus_url,
+                cached_at=now if (medlineplus_summary or medlineplus_url) else None,
+            )
+            session.add(existing)
+        else:
+            existing.canonical_name = clean_name
+            if condition_key is not None:
+                existing.condition_key = condition_key.strip().lower() or existing.condition_key
+            if icd10_code is not None:
+                existing.icd10_code = icd10_code
+            existing.status = norm_status
+            if severity is not None:
+                existing.severity = severity
+            if notes is not None:
+                existing.notes = notes
+            if constraint_tags is not None:
+                existing.constraint_tags = json.dumps(constraint_tags)
+            if medlineplus_summary is not None:
+                existing.medlineplus_summary = medlineplus_summary
+                existing.cached_at = now
+            if medlineplus_url is not None:
+                existing.medlineplus_url = medlineplus_url
+                existing.cached_at = now
+            existing.updated_at = now
+
+        session.flush()
+        return existing.to_dict()
+
+
+def update_user_condition(
+    condition_id: str,
+    *,
+    user_id: str = "default_user",
+    status: Optional[str] = None,
+    severity: Optional[str] = None,
+    notes: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Update a user-owned condition by ID. Returns None if not found or owned by another user."""
+    parsed_id = parse_uuid(condition_id)
+    if parsed_id is None:
+        raise ValueError("Invalid condition ID")
+    scoped_user_id = _scope_user_id(user_id)
+
+    with get_db_session() as session:
+        row = (
+            session.query(UserCondition)
+            .filter(
+                and_(
+                    UserCondition.id == parsed_id,
+                    UserCondition.user_id == scoped_user_id,
+                )
+            )
+            .first()
+        )
+        if row is None:
+            return None
+        if status is not None:
+            norm_status = status.strip().lower()
+            if norm_status not in ("active", "resolved"):
+                raise ValueError("status must be 'active' or 'resolved'.")
+            row.status = norm_status
+        if severity is not None:
+            row.severity = severity.strip() or None
+        if notes is not None:
+            row.notes = notes.strip() or None
+        row.updated_at = utcnow()
+        session.flush()
+        return row.to_dict()
+
+
+def delete_user_condition(condition_id: str, user_id: str = "default_user") -> bool:
+    """Delete a user-owned condition by ID."""
+    parsed_id = parse_uuid(condition_id)
+    if parsed_id is None:
+        return False
+    scoped_user_id = _scope_user_id(user_id)
+    with get_db_session() as session:
+        row = (
+            session.query(UserCondition)
+            .filter(
+                and_(
+                    UserCondition.id == parsed_id,
+                    UserCondition.user_id == scoped_user_id,
+                )
+            )
+            .first()
+        )
+        if row is None:
+            return False
+        session.delete(row)
+        return True
+
+
+def get_active_condition_constraints(user_id: str = "default_user") -> dict[str, Any]:
+    """Aggregate deterministic nutrition, fitness, AQI, and high-risk clinical flags across active conditions."""
+    active_conditions = list_user_conditions(user_id=user_id, status="active")
+    nutrition_flags: list[str] = []
+    fitness_flags: list[str] = []
+    aqi_sensitivity = "normal"
+    high_risk_clinical = False
+    high_risk_conditions: list[str] = []
+    names: list[str] = []
+
+    for cond in active_conditions:
+        names.append(cond["canonical_name"])
+        tags = cond.get("constraint_tags") or {}
+        if isinstance(tags, dict):
+            for flag in tags.get("nutrition_flags") or []:
+                if flag not in nutrition_flags:
+                    nutrition_flags.append(flag)
+            for flag in tags.get("fitness_flags") or []:
+                if flag not in fitness_flags:
+                    fitness_flags.append(flag)
+            if tags.get("aqi_sensitivity") == "high":
+                aqi_sensitivity = "high"
+            if tags.get("high_risk_clinical"):
+                high_risk_clinical = True
+                high_risk_conditions.append(cond["canonical_name"])
+
+    return {
+        "active_conditions": active_conditions,
+        "condition_names": names,
+        "nutrition_flags": nutrition_flags,
+        "fitness_flags": fitness_flags,
+        "aqi_sensitivity": aqi_sensitivity,
+        "high_risk_clinical": high_risk_clinical,
+        "high_risk_conditions": high_risk_conditions,
+    }
+
+
+def create_health_metric(
+    *,
+    user_id: str = "default_user",
+    metric_type: str,
+    value: float,
+    unit: Optional[str] = None,
+    measurement_type: str = "point",
+    sleep_start: Optional[datetime | str] = None,
+    sleep_end: Optional[datetime | str] = None,
+    wake_date: Optional[date | str] = None,
+    notes: Optional[str] = None,
+    source: str = "chat",
+    logged_at: Optional[datetime | str] = None,
+    tz_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Create a normalized, user-scoped HealthMetric."""
+    scoped_user_id = _scope_user_id(user_id)
+    clean_type = (metric_type or "").strip().lower()
+    if not clean_type:
+        raise ValueError("metric_type is required.")
+
+    norm_meas = (measurement_type or "point").strip().lower()
+    if norm_meas not in ALLOWED_METRIC_MEASUREMENT_TYPES:
+        raise ValueError("measurement_type must be 'point', 'cumulative', or 'incremental'.")
+
+    norm_val, norm_unit = normalize_metric_unit(clean_type, value, unit)
+    resolved_logged_at = parse_logged_at(logged_at, tz_name=tz_name, user_id=scoped_user_id)
+
+    parsed_sleep_start = (
+        parse_logged_at(sleep_start, tz_name=tz_name, user_id=scoped_user_id)
+        if sleep_start
+        else None
+    )
+    parsed_sleep_end = (
+        parse_logged_at(sleep_end, tz_name=tz_name, user_id=scoped_user_id)
+        if sleep_end
+        else None
+    )
+    parsed_wake_date: Optional[date] = None
+    if isinstance(wake_date, date) and not isinstance(wake_date, datetime):
+        parsed_wake_date = wake_date
+    elif isinstance(wake_date, str) and wake_date.strip():
+        parsed_wake_date = parse_due_date(wake_date.strip())
+    elif clean_type == "sleep_hours":
+        tz, _ = resolve_timezone(tz_name=tz_name, user_id=scoped_user_id)
+        anchor = parsed_sleep_end or resolved_logged_at
+        parsed_wake_date = _utc_naive_to_local_date(anchor, tz)
+
+    with get_db_session() as session:
+        _ensure_user_exists(session, scoped_user_id)
+        metric = HealthMetric(
+            user_id=scoped_user_id,
+            metric_type=clean_type,
+            value=norm_val,
+            unit=norm_unit,
+            measurement_type=norm_meas,
+            sleep_start=parsed_sleep_start,
+            sleep_end=parsed_sleep_end,
+            wake_date=parsed_wake_date,
+            notes=notes.strip() if isinstance(notes, str) and notes.strip() else None,
+            source=(source or "chat").strip(),
+            logged_at=resolved_logged_at,
+        )
+        session.add(metric)
+        session.flush()
+        return metric.to_dict()
+
+
+def list_health_metrics(
+    *,
+    user_id: str = "default_user",
+    metric_type: Optional[str] = None,
+    days: Optional[int] = 30,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """List user-scoped health metrics ordered most-recent first."""
+    scoped_user_id = _scope_user_id(user_id)
+    with get_db_session() as session:
+        q = session.query(HealthMetric).filter(HealthMetric.user_id == scoped_user_id)
+        if metric_type and metric_type.strip():
+            q = q.filter(HealthMetric.metric_type == metric_type.strip().lower())
+        if days is not None and int(days) > 0:
+            cutoff = utcnow() - timedelta(days=int(days))
+            q = q.filter(HealthMetric.logged_at >= cutoff)
+        rows = (
+            q.order_by(HealthMetric.logged_at.desc())
+            .limit(max(1, min(500, int(limit))))
+            .all()
+        )
+        return [r.to_dict() for r in rows]
+
+
+def _aggregate_day_steps(rows: list[HealthMetric]) -> float:
+    """Aggregate daily steps: max(cumulative) + sum(incremental) (defaulting point to incremental)."""
+    cum_vals = [r.value for r in rows if r.measurement_type == "cumulative"]
+    inc_vals = [r.value for r in rows if r.measurement_type != "cumulative"]
+    total = (max(cum_vals) if cum_vals else 0.0) + sum(inc_vals)
+    return round(total, 1)
+
+
+def get_health_metrics_summary(
+    *,
+    user_id: str = "default_user",
+    metric_type: Optional[str] = None,
+    days: int = 30,
+    target_date: Optional[date | str] = None,
+    tz_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Return Level 2 aggregated health metrics respecting per-metric semantics."""
+    scoped_user_id = _scope_user_id(user_id)
+    tz, resolved_tz = resolve_timezone(tz_name=tz_name, user_id=scoped_user_id)
+    _, _, local_date, _ = get_local_day_bounds(
+        tz_name=resolved_tz,
+        target_date=target_date,
+        user_id=scoped_user_id,
+    )
+    cutoff = utcnow() - timedelta(days=max(1, int(days)) + 1)
+
+    with get_db_session() as session:
+        q = session.query(HealthMetric).filter(
+            and_(
+                HealthMetric.user_id == scoped_user_id,
+                HealthMetric.logged_at >= cutoff,
+            )
+        )
+        if metric_type and metric_type.strip():
+            q = q.filter(HealthMetric.metric_type == metric_type.strip().lower())
+        rows = q.order_by(HealthMetric.logged_at.asc()).all()
+
+        by_type: dict[str, list[HealthMetric]] = {}
+        for r in rows:
+            by_type.setdefault(r.metric_type, []).append(r)
+
+        summary: dict[str, Any] = {}
+        for mtype, mrows in by_type.items():
+            mode = METRIC_AGGREGATION_MODE.get(mtype, "latest")
+            unit = mrows[-1].unit
+            if mode == "latest":
+                latest_row = mrows[-1]
+                summary[mtype] = {
+                    "aggregation": "latest",
+                    "value": latest_row.value,
+                    "unit": unit,
+                    "logged_at": latest_row.logged_at.isoformat(),
+                    "count": len(mrows),
+                }
+            elif mode == "sum":
+                today_rows = [r for r in mrows if _utc_naive_to_local_date(r.logged_at, tz) == local_date]
+                summary[mtype] = {
+                    "aggregation": "daily_sum",
+                    "today_value": round(sum(r.value for r in today_rows), 2),
+                    "unit": unit,
+                    "date": local_date.isoformat(),
+                    "count_today": len(today_rows),
+                }
+            elif mode == "sum_wake_date":
+                today_rows = [
+                    r
+                    for r in mrows
+                    if (r.wake_date or _utc_naive_to_local_date(r.logged_at, tz)) == local_date
+                ]
+                summary[mtype] = {
+                    "aggregation": "wake_date_sum",
+                    "today_value": round(sum(r.value for r in today_rows), 2),
+                    "unit": unit,
+                    "wake_date": local_date.isoformat(),
+                    "count_today": len(today_rows),
+                }
+            elif mode == "steps_hybrid":
+                today_rows = [r for r in mrows if _utc_naive_to_local_date(r.logged_at, tz) == local_date]
+                summary[mtype] = {
+                    "aggregation": "cumulative_max_plus_incremental",
+                    "today_value": _aggregate_day_steps(today_rows),
+                    "unit": unit,
+                    "date": local_date.isoformat(),
+                    "count_today": len(today_rows),
+                }
+
+        recent_dicts = [r.to_dict() for r in sorted(rows, key=lambda x: x.logged_at, reverse=True)[:25]]
+
+    return {
+        "date": local_date.isoformat(),
+        "timezone": resolved_tz,
+        "metrics": summary,
+        "recent": recent_dicts,
+    }
+
+
+def get_health_metric_trend(
+    *,
+    user_id: str = "default_user",
+    metric_type: str = "weight",
+    days: int = 30,
+    tz_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Return daily time-series trend for a metric respecting aggregation semantics."""
+    scoped_user_id = _scope_user_id(user_id)
+    clean_type = (metric_type or "weight").strip().lower()
+    tz, resolved_tz = resolve_timezone(tz_name=tz_name, user_id=scoped_user_id)
+    cutoff = utcnow() - timedelta(days=max(1, int(days)))
+
+    with get_db_session() as session:
+        rows = (
+            session.query(HealthMetric)
+            .filter(
+                and_(
+                    HealthMetric.user_id == scoped_user_id,
+                    HealthMetric.metric_type == clean_type,
+                    HealthMetric.logged_at >= cutoff,
+                )
+            )
+            .order_by(HealthMetric.logged_at.asc())
+            .all()
+        )
+
+        by_day: dict[str, list[HealthMetric]] = {}
+        for r in rows:
+            day_key = (
+                r.wake_date.isoformat()
+                if clean_type == "sleep_hours" and r.wake_date is not None
+                else _utc_naive_to_local_date(r.logged_at, tz).isoformat()
+            )
+            by_day.setdefault(day_key, []).append(r)
+
+        mode = METRIC_AGGREGATION_MODE.get(clean_type, "latest")
+        points: list[dict[str, Any]] = []
+        for day_str in sorted(by_day.keys()):
+            day_rows = by_day[day_str]
+            if mode == "latest":
+                val = day_rows[-1].value
+            elif mode in ("sum", "sum_wake_date"):
+                val = round(sum(r.value for r in day_rows), 2)
+            elif mode == "steps_hybrid":
+                val = _aggregate_day_steps(day_rows)
+            else:
+                val = day_rows[-1].value
+            points.append({"date": day_str, "value": val, "unit": day_rows[-1].unit})
+
+    return {
+        "metric_type": clean_type,
+        "timezone": resolved_tz,
+        "days": int(days),
+        "points": points,
+    }
+
+
+def get_latest_weight_kg(user_id: str = "default_user") -> Optional[float]:
+    """Return user's latest recorded weight in kg, or None if unrecorded."""
+    scoped_user_id = _scope_user_id(user_id)
+    with get_db_session() as session:
+        row = (
+            session.query(HealthMetric)
+            .filter(
+                and_(
+                    HealthMetric.user_id == scoped_user_id,
+                    HealthMetric.metric_type == "weight",
+                )
+            )
+            .order_by(HealthMetric.logged_at.desc())
+            .first()
+        )
+        return float(row.value) if row is not None else None
+
+
+def update_health_metric(
+    metric_id: str,
+    *,
+    user_id: str = "default_user",
+    value: Optional[float] = None,
+    unit: Optional[str] = None,
+    notes: Optional[str] = None,
+    logged_at: Optional[datetime | str] = None,
+    tz_name: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Update a user-owned HealthMetric by ID."""
+    parsed_id = parse_uuid(metric_id)
+    if parsed_id is None:
+        raise ValueError("Invalid metric ID")
+    scoped_user_id = _scope_user_id(user_id)
+
+    with get_db_session() as session:
+        row = (
+            session.query(HealthMetric)
+            .filter(and_(HealthMetric.id == parsed_id, HealthMetric.user_id == scoped_user_id))
+            .first()
+        )
+        if row is None:
+            return None
+        if value is not None:
+            norm_val, norm_unit = normalize_metric_unit(row.metric_type, value, unit or row.unit)
+            row.value = norm_val
+            row.unit = norm_unit
+        if notes is not None:
+            row.notes = notes.strip() or None
+        if logged_at is not None:
+            row.logged_at = parse_logged_at(logged_at, tz_name=tz_name, user_id=scoped_user_id)
+        session.flush()
+        return row.to_dict()
+
+
+def delete_health_metric(metric_id: str, user_id: str = "default_user") -> bool:
+    """Delete a user-owned HealthMetric by ID."""
+    parsed_id = parse_uuid(metric_id)
+    if parsed_id is None:
+        return False
+    scoped_user_id = _scope_user_id(user_id)
+    with get_db_session() as session:
+        row = (
+            session.query(HealthMetric)
+            .filter(and_(HealthMetric.id == parsed_id, HealthMetric.user_id == scoped_user_id))
+            .first()
+        )
+        if row is None:
+            return False
+        session.delete(row)
+        return True
+
+
+def create_workout_session(
+    *,
+    user_id: str = "default_user",
+    activity_type: str,
+    duration_minutes: int,
+    calories_burned: Optional[int] = None,
+    estimated_with_default_weight: bool = False,
+    avg_heart_rate: Optional[int] = None,
+    max_heart_rate: Optional[int] = None,
+    distance_km: Optional[float] = None,
+    distance_unit: str = "km",
+    notes: Optional[str] = None,
+    source: str = "chat",
+    logged_at: Optional[datetime | str] = None,
+    tz_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Create a user-scoped WorkoutSession."""
+    scoped_user_id = _scope_user_id(user_id)
+    clean_activity = (activity_type or "").strip().lower()
+    if not clean_activity:
+        raise ValueError("activity_type is required.")
+    dur = max(1, int(duration_minutes))
+    norm_dist = normalize_distance_to_km(distance_km, distance_unit) if distance_km is not None else None
+    resolved_logged_at = parse_logged_at(logged_at, tz_name=tz_name, user_id=scoped_user_id)
+    ended_at = resolved_logged_at + timedelta(minutes=dur)
+
+    with get_db_session() as session:
+        _ensure_user_exists(session, scoped_user_id)
+        row = WorkoutSession(
+            user_id=scoped_user_id,
+            activity_type=clean_activity,
+            duration_minutes=dur,
+            calories_burned=int(calories_burned) if calories_burned is not None else None,
+            estimated_with_default_weight=bool(estimated_with_default_weight),
+            avg_heart_rate=int(avg_heart_rate) if avg_heart_rate is not None else None,
+            max_heart_rate=int(max_heart_rate) if max_heart_rate is not None else None,
+            distance_km=norm_dist,
+            notes=notes.strip() if isinstance(notes, str) and notes.strip() else None,
+            source=(source or "chat").strip(),
+            logged_at=resolved_logged_at,
+            ended_at=ended_at,
+        )
+        session.add(row)
+        session.flush()
+        return row.to_dict()
+
+
+def list_workout_sessions(
+    *,
+    user_id: str = "default_user",
+    days: Optional[int] = 30,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """List user-scoped WorkoutSession rows newest first."""
+    scoped_user_id = _scope_user_id(user_id)
+    with get_db_session() as session:
+        q = session.query(WorkoutSession).filter(WorkoutSession.user_id == scoped_user_id)
+        if days is not None and int(days) > 0:
+            cutoff = utcnow() - timedelta(days=int(days))
+            q = q.filter(WorkoutSession.logged_at >= cutoff)
+        rows = (
+            q.order_by(WorkoutSession.logged_at.desc())
+            .limit(max(1, min(500, int(limit))))
+            .all()
+        )
+        return [r.to_dict() for r in rows]
+
+
+def get_workout_summary(
+    *,
+    user_id: str = "default_user",
+    days: int = 7,
+    tz_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Return Level 2 workout stats, daily series/heatmap buckets, and weekly target progress."""
+    scoped_user_id = _scope_user_id(user_id)
+    tz, resolved_tz = resolve_timezone(tz_name=tz_name, user_id=scoped_user_id)
+    _, _, today_local, _ = get_local_day_bounds(tz_name=resolved_tz, user_id=scoped_user_id)
+    window_days = max(1, int(days))
+    start_date_local = today_local - timedelta(days=window_days - 1)
+    cutoff_utc, _, _, _ = get_local_day_bounds(
+        tz_name=resolved_tz,
+        target_date=start_date_local,
+        user_id=scoped_user_id,
+    )
+
+    with get_db_session() as session:
+        rows = (
+            session.query(WorkoutSession)
+            .filter(
+                and_(
+                    WorkoutSession.user_id == scoped_user_id,
+                    WorkoutSession.logged_at >= cutoff_utc,
+                )
+            )
+            .order_by(WorkoutSession.logged_at.desc())
+            .all()
+        )
+        profile = (
+            session.query(UserHealthProfile)
+            .filter(UserHealthProfile.user_id == scoped_user_id)
+            .first()
+        )
+
+        daily: dict[str, dict[str, Any]] = {}
+        total_duration = 0
+        total_calories = 0
+        active_days: set[str] = set()
+        today_calories = 0
+        today_minutes = 0
+
+        for w in rows:
+            d_str = _utc_naive_to_local_date(w.logged_at, tz).isoformat()
+            active_days.add(d_str)
+            dur = int(w.duration_minutes or 0)
+            cals = int(w.calories_burned or 0)
+            total_duration += dur
+            total_calories += cals
+            if d_str == today_local.isoformat():
+                today_calories += cals
+                today_minutes += dur
+            bucket = daily.setdefault(
+                d_str,
+                {"date": d_str, "sessions": 0, "duration_minutes": 0, "calories_burned": 0},
+            )
+            bucket["sessions"] += 1
+            bucket["duration_minutes"] += dur
+            bucket["calories_burned"] += cals
+
+        weekly_target_days = profile.weekly_workout_days if profile else None
+        session_dicts = [w.to_dict() for w in rows]
+
+    return {
+        "days": window_days,
+        "timezone": resolved_tz,
+        "session_count": len(session_dicts),
+        "active_days": len(active_days),
+        "weekly_workout_days_target": weekly_target_days,
+        "total_duration_minutes": total_duration,
+        "total_calories_burned": total_calories,
+        "today_duration_minutes": today_minutes,
+        "today_calories_burned": today_calories,
+        "daily_breakdown": [daily[k] for k in sorted(daily.keys())],
+        "sessions": session_dicts,
+    }
+
+
+def update_workout_session(
+    workout_id: str,
+    *,
+    user_id: str = "default_user",
+    activity_type: Optional[str] = None,
+    duration_minutes: Optional[int] = None,
+    calories_burned: Optional[int] = None,
+    distance_km: Optional[float] = None,
+    avg_heart_rate: Optional[int] = None,
+    notes: Optional[str] = None,
+    logged_at: Optional[datetime | str] = None,
+    tz_name: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Update a user-owned WorkoutSession by ID."""
+    parsed_id = parse_uuid(workout_id)
+    if parsed_id is None:
+        raise ValueError("Invalid workout ID")
+    scoped_user_id = _scope_user_id(user_id)
+
+    with get_db_session() as session:
+        row = (
+            session.query(WorkoutSession)
+            .filter(and_(WorkoutSession.id == parsed_id, WorkoutSession.user_id == scoped_user_id))
+            .first()
+        )
+        if row is None:
+            return None
+        if activity_type is not None and activity_type.strip():
+            row.activity_type = activity_type.strip().lower()
+        if duration_minutes is not None:
+            row.duration_minutes = max(1, int(duration_minutes))
+        if calories_burned is not None:
+            row.calories_burned = max(0, int(calories_burned))
+        if distance_km is not None:
+            row.distance_km = round(float(distance_km), 3)
+        if avg_heart_rate is not None:
+            row.avg_heart_rate = int(avg_heart_rate)
+        if notes is not None:
+            row.notes = notes.strip() or None
+        if logged_at is not None:
+            row.logged_at = parse_logged_at(logged_at, tz_name=tz_name, user_id=scoped_user_id)
+        row.ended_at = row.logged_at + timedelta(minutes=row.duration_minutes)
+        session.flush()
+        return row.to_dict()
+
+
+def delete_workout_session(workout_id: str, user_id: str = "default_user") -> bool:
+    """Delete a user-owned WorkoutSession by ID."""
+    parsed_id = parse_uuid(workout_id)
+    if parsed_id is None:
+        return False
+    scoped_user_id = _scope_user_id(user_id)
+    with get_db_session() as session:
+        row = (
+            session.query(WorkoutSession)
+            .filter(and_(WorkoutSession.id == parsed_id, WorkoutSession.user_id == scoped_user_id))
+            .first()
+        )
+        if row is None:
+            return False
+        session.delete(row)
+        return True
+
+
+def save_diet_plan(
+    *,
+    user_id: str = "default_user",
+    name: str,
+    goal: Optional[str] = None,
+    target_calories: Optional[int] = None,
+    target_protein_g: Optional[int] = None,
+    target_carbs_g: Optional[int] = None,
+    target_fat_g: Optional[int] = None,
+    meals: list[dict[str, Any]],
+    tz_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Save a new active DietPlan, atomically deactivating any prior active plans for that user."""
+    scoped_user_id = _scope_user_id(user_id)
+    clean_name = (name or "").strip()
+    if not clean_name:
+        raise ValueError("Diet plan name cannot be empty.")
+    if not isinstance(meals, list) or not meals:
+        raise ValueError("Diet plan must include at least one meal.")
+
+    _, _, today_local, _ = get_local_day_bounds(tz_name=tz_name, user_id=scoped_user_id)
+    with get_db_session() as session:
+        _ensure_user_exists(session, scoped_user_id)
+        prior_active = (
+            session.query(DietPlan)
+            .filter(and_(DietPlan.user_id == scoped_user_id, DietPlan.is_active.is_(True)))
+            .all()
+        )
+        for p in prior_active:
+            p.is_active = False
+            p.active_until = today_local
+            p.updated_at = utcnow()
+
+        plan = DietPlan(
+            user_id=scoped_user_id,
+            name=clean_name,
+            goal=goal.strip().lower() if isinstance(goal, str) and goal.strip() else None,
+            target_calories=int(target_calories) if target_calories is not None else None,
+            target_protein_g=int(target_protein_g) if target_protein_g is not None else None,
+            target_carbs_g=int(target_carbs_g) if target_carbs_g is not None else None,
+            target_fat_g=int(target_fat_g) if target_fat_g is not None else None,
+            meals_json=json.dumps(meals),
+            is_active=True,
+            active_from=today_local,
+        )
+        session.add(plan)
+        session.flush()
+        return plan.to_dict()
+
+
+def get_active_diet_plan(user_id: str = "default_user") -> Optional[dict[str, Any]]:
+    """Return the currently active DietPlan for `user_id`, if any."""
+    scoped_user_id = _scope_user_id(user_id)
+    with get_db_session() as session:
+        plan = (
+            session.query(DietPlan)
+            .filter(and_(DietPlan.user_id == scoped_user_id, DietPlan.is_active.is_(True)))
+            .order_by(DietPlan.created_at.desc())
+            .first()
+        )
+        return plan.to_dict() if plan else None
+
+
+def list_diet_plans(user_id: str = "default_user", limit: int = 20) -> list[dict[str, Any]]:
+    """List user-scoped DietPlans."""
+    scoped_user_id = _scope_user_id(user_id)
+    with get_db_session() as session:
+        rows = (
+            session.query(DietPlan)
+            .filter(DietPlan.user_id == scoped_user_id)
+            .order_by(DietPlan.is_active.desc(), DietPlan.created_at.desc())
+            .limit(max(1, min(100, int(limit))))
+            .all()
+        )
+        return [r.to_dict() for r in rows]
+
+
+def update_diet_plan(
+    plan_id: str,
+    *,
+    user_id: str = "default_user",
+    name: Optional[str] = None,
+    target_calories: Optional[int] = None,
+    target_protein_g: Optional[int] = None,
+    target_carbs_g: Optional[int] = None,
+    target_fat_g: Optional[int] = None,
+    meals: Optional[list[dict[str, Any]]] = None,
+    is_active: Optional[bool] = None,
+) -> Optional[dict[str, Any]]:
+    """Update a user-owned DietPlan by ID."""
+    parsed_id = parse_uuid(plan_id)
+    if parsed_id is None:
+        raise ValueError("Invalid diet plan ID")
+    scoped_user_id = _scope_user_id(user_id)
+
+    with get_db_session() as session:
+        plan = (
+            session.query(DietPlan)
+            .filter(and_(DietPlan.id == parsed_id, DietPlan.user_id == scoped_user_id))
+            .first()
+        )
+        if plan is None:
+            return None
+        if name is not None and name.strip():
+            plan.name = name.strip()
+        if target_calories is not None:
+            plan.target_calories = int(target_calories)
+        if target_protein_g is not None:
+            plan.target_protein_g = int(target_protein_g)
+        if target_carbs_g is not None:
+            plan.target_carbs_g = int(target_carbs_g)
+        if target_fat_g is not None:
+            plan.target_fat_g = int(target_fat_g)
+        if meals is not None:
+            plan.meals_json = json.dumps(meals)
+        if is_active is not None:
+            plan.is_active = bool(is_active)
+            if not is_active and plan.active_until is None:
+                plan.active_until = utcnow().date()
+        plan.updated_at = utcnow()
+        session.flush()
+        return plan.to_dict()
+
+
+def delete_diet_plan(plan_id: str, user_id: str = "default_user") -> bool:
+    """Delete a user-owned DietPlan by ID."""
+    parsed_id = parse_uuid(plan_id)
+    if parsed_id is None:
+        return False
+    scoped_user_id = _scope_user_id(user_id)
+    with get_db_session() as session:
+        plan = (
+            session.query(DietPlan)
+            .filter(and_(DietPlan.id == parsed_id, DietPlan.user_id == scoped_user_id))
+            .first()
+        )
+        if plan is None:
+            return False
+        session.delete(plan)
+        return True
+
+
+def create_meal_calculation_draft(
+    *,
+    user_id: str = "default_user",
+    payload: dict[str, Any],
+    ttl_minutes: int = 30,
+) -> str:
+    """Persist an expiring user-scoped meal calculation draft and return its calculation_id."""
+    scoped_user_id = _scope_user_id(user_id)
+    calc_id = f"calc_{uuid.uuid4().hex[:16]}"
+    now = utcnow()
+    expires_at = now + timedelta(minutes=max(1, int(ttl_minutes)))
+    with get_db_session() as session:
+        _ensure_user_exists(session, scoped_user_id)
+        # Prune expired drafts for this user opportunistically
+        session.query(MealCalculationDraft).filter(
+            and_(
+                MealCalculationDraft.user_id == scoped_user_id,
+                MealCalculationDraft.expires_at < now,
+            )
+        ).delete(synchronize_session=False)
+        session.add(
+            MealCalculationDraft(
+                id=calc_id,
+                user_id=scoped_user_id,
+                payload_json=json.dumps(payload),
+                expires_at=expires_at,
+                created_at=now,
+            )
+        )
+    return calc_id
+
+
+def get_meal_calculation_draft(
+    calculation_id: str,
+    *,
+    user_id: str = "default_user",
+) -> Optional[dict[str, Any]]:
+    """Retrieve a non-expired, user-owned meal calculation draft."""
+    scoped_user_id = _scope_user_id(user_id)
+    clean_id = (calculation_id or "").strip()
+    if not clean_id:
+        return None
+    now = utcnow()
+    with get_db_session() as session:
+        draft = (
+            session.query(MealCalculationDraft)
+            .filter(
+                and_(
+                    MealCalculationDraft.id == clean_id,
+                    MealCalculationDraft.user_id == scoped_user_id,
+                )
+            )
+            .first()
+        )
+        if draft is None or draft.expires_at < now:
+            return None
+        return {
+            "id": draft.id,
+            "user_id": draft.user_id,
+            "payload": _safe_json_loads(draft.payload_json, {}),
+            "logged_meal_id": str(draft.logged_meal_id) if draft.logged_meal_id else None,
+            "expires_at": draft.expires_at.isoformat(),
+        }
+
+
+def create_meal_log(
+    *,
+    user_id: str = "default_user",
+    meal_name: str,
+    meal_type: str = "snack",
+    ingredients: Optional[list[str]] = None,
+    calories: int = 0,
+    protein_g: float = 0.0,
+    carbs_g: float = 0.0,
+    fat_g: float = 0.0,
+    fiber_g: float = 0.0,
+    allergen_warning: Optional[list[dict[str, str]]] = None,
+    calculation_id: Optional[str] = None,
+    source: str = "chat",
+    logged_at: Optional[datetime | str] = None,
+    tz_name: Optional[str] = None,
+) -> tuple[dict[str, Any], bool]:
+    """
+    Persist a user-scoped MealLog. If `calculation_id` was already logged by this user,
+    return `(existing_meal_dict, True)` idempotently without creating a duplicate.
+    """
+    scoped_user_id = _scope_user_id(user_id)
+    clean_name = (meal_name or "").strip() or "Logged Meal"
+    clean_type = (meal_type or "snack").strip().lower()
+    resolved_logged_at = parse_logged_at(logged_at, tz_name=tz_name, user_id=scoped_user_id)
+    clean_calc_id = calculation_id.strip() if isinstance(calculation_id, str) and calculation_id.strip() else None
+
+    with get_db_session() as session:
+        _ensure_user_exists(session, scoped_user_id)
+
+        if clean_calc_id:
+            draft = (
+                session.query(MealCalculationDraft)
+                .filter(
+                    and_(
+                        MealCalculationDraft.id == clean_calc_id,
+                        MealCalculationDraft.user_id == scoped_user_id,
+                    )
+                )
+                .first()
+            )
+            if draft is not None and draft.logged_meal_id is not None:
+                existing_meal = (
+                    session.query(MealLog)
+                    .filter(
+                        and_(
+                            MealLog.id == draft.logged_meal_id,
+                            MealLog.user_id == scoped_user_id,
+                        )
+                    )
+                    .first()
+                )
+                if existing_meal is not None:
+                    return existing_meal.to_dict(), True
+
+        meal = MealLog(
+            user_id=scoped_user_id,
+            meal_name=clean_name,
+            meal_type=clean_type,
+            ingredients_json=json.dumps(list(ingredients or [])),
+            calories=max(0, int(round(calories))),
+            protein_g=round(max(0.0, float(protein_g)), 1),
+            carbs_g=round(max(0.0, float(carbs_g)), 1),
+            fat_g=round(max(0.0, float(fat_g)), 1),
+            fiber_g=round(max(0.0, float(fiber_g)), 1),
+            allergen_warning=json.dumps(allergen_warning) if allergen_warning else None,
+            calculation_id=clean_calc_id,
+            source=(source or "chat").strip(),
+            logged_at=resolved_logged_at,
+        )
+        session.add(meal)
+        session.flush()
+
+        if clean_calc_id:
+            draft = (
+                session.query(MealCalculationDraft)
+                .filter(
+                    and_(
+                        MealCalculationDraft.id == clean_calc_id,
+                        MealCalculationDraft.user_id == scoped_user_id,
+                    )
+                )
+                .first()
+            )
+            if draft is not None:
+                draft.logged_meal_id = meal.id
+                session.flush()
+
+        return meal.to_dict(), False
+
+
+def list_meal_logs(
+    *,
+    user_id: str = "default_user",
+    target_date: Optional[date | str] = None,
+    days: Optional[int] = None,
+    limit: int = 200,
+    tz_name: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """List user-scoped MealLogs filtered by local calendar date or trailing days."""
+    scoped_user_id = _scope_user_id(user_id)
+    with get_db_session() as session:
+        q = session.query(MealLog).filter(MealLog.user_id == scoped_user_id)
+        if target_date is not None:
+            start_utc, end_utc, _, _ = get_local_day_bounds(
+                tz_name=tz_name,
+                target_date=target_date,
+                user_id=scoped_user_id,
+            )
+            q = q.filter(and_(MealLog.logged_at >= start_utc, MealLog.logged_at < end_utc))
+        elif days is not None and int(days) > 0:
+            cutoff = utcnow() - timedelta(days=int(days))
+            q = q.filter(MealLog.logged_at >= cutoff)
+        rows = (
+            q.order_by(MealLog.logged_at.desc())
+            .limit(max(1, min(500, int(limit))))
+            .all()
+        )
+        return [r.to_dict() for r in rows]
+
+
+def get_nutrition_summary(
+    *,
+    user_id: str = "default_user",
+    target_date: Optional[date | str] = None,
+    tz_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Return Level 2 local-day macro totals vs active DietPlan targets."""
+    scoped_user_id = _scope_user_id(user_id)
+    start_utc, end_utc, local_date, resolved_tz = get_local_day_bounds(
+        tz_name=tz_name,
+        target_date=target_date,
+        user_id=scoped_user_id,
+    )
+
+    with get_db_session() as session:
+        meals = (
+            session.query(MealLog)
+            .filter(
+                and_(
+                    MealLog.user_id == scoped_user_id,
+                    MealLog.logged_at >= start_utc,
+                    MealLog.logged_at < end_utc,
+                )
+            )
+            .order_by(MealLog.logged_at.asc())
+            .all()
+        )
+        active_plan = (
+            session.query(DietPlan)
+            .filter(and_(DietPlan.user_id == scoped_user_id, DietPlan.is_active.is_(True)))
+            .order_by(DietPlan.created_at.desc())
+            .first()
+        )
+
+        totals = {
+            "calories": sum(int(m.calories or 0) for m in meals),
+            "protein_g": round(sum(float(m.protein_g or 0.0) for m in meals), 1),
+            "carbs_g": round(sum(float(m.carbs_g or 0.0) for m in meals), 1),
+            "fat_g": round(sum(float(m.fat_g or 0.0) for m in meals), 1),
+            "fiber_g": round(sum(float(m.fiber_g or 0.0) for m in meals), 1),
+        }
+
+        targets: Optional[dict[str, Any]] = None
+        remaining: Optional[dict[str, Any]] = None
+        if active_plan is not None:
+            targets = {
+                "plan_id": str(active_plan.id),
+                "plan_name": active_plan.name,
+                "calories": active_plan.target_calories,
+                "protein_g": active_plan.target_protein_g,
+                "carbs_g": active_plan.target_carbs_g,
+                "fat_g": active_plan.target_fat_g,
+            }
+            remaining = {
+                "calories": (
+                    active_plan.target_calories - totals["calories"]
+                    if active_plan.target_calories is not None
+                    else None
+                ),
+                "protein_g": (
+                    round(active_plan.target_protein_g - totals["protein_g"], 1)
+                    if active_plan.target_protein_g is not None
+                    else None
+                ),
+                "carbs_g": (
+                    round(active_plan.target_carbs_g - totals["carbs_g"], 1)
+                    if active_plan.target_carbs_g is not None
+                    else None
+                ),
+                "fat_g": (
+                    round(active_plan.target_fat_g - totals["fat_g"], 1)
+                    if active_plan.target_fat_g is not None
+                    else None
+                ),
+            }
+
+        meal_dicts = [m.to_dict() for m in meals]
+
+    return {
+        "date": local_date.isoformat(),
+        "timezone": resolved_tz,
+        "meal_count": len(meal_dicts),
+        "totals": totals,
+        "targets": targets,
+        "remaining": remaining,
+        "meals": meal_dicts,
+    }
+
+
+def update_meal_log(
+    meal_id: str,
+    *,
+    user_id: str = "default_user",
+    meal_name: Optional[str] = None,
+    meal_type: Optional[str] = None,
+    calories: Optional[int] = None,
+    protein_g: Optional[float] = None,
+    carbs_g: Optional[float] = None,
+    fat_g: Optional[float] = None,
+    fiber_g: Optional[float] = None,
+    ingredients: Optional[list[str]] = None,
+    logged_at: Optional[datetime | str] = None,
+    tz_name: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """Update a user-owned MealLog by ID."""
+    parsed_id = parse_uuid(meal_id)
+    if parsed_id is None:
+        raise ValueError("Invalid meal ID")
+    scoped_user_id = _scope_user_id(user_id)
+
+    with get_db_session() as session:
+        row = (
+            session.query(MealLog)
+            .filter(and_(MealLog.id == parsed_id, MealLog.user_id == scoped_user_id))
+            .first()
+        )
+        if row is None:
+            return None
+        if meal_name is not None and meal_name.strip():
+            row.meal_name = meal_name.strip()
+        if meal_type is not None and meal_type.strip():
+            row.meal_type = meal_type.strip().lower()
+        if calories is not None:
+            row.calories = max(0, int(calories))
+        if protein_g is not None:
+            row.protein_g = round(max(0.0, float(protein_g)), 1)
+        if carbs_g is not None:
+            row.carbs_g = round(max(0.0, float(carbs_g)), 1)
+        if fat_g is not None:
+            row.fat_g = round(max(0.0, float(fat_g)), 1)
+        if fiber_g is not None:
+            row.fiber_g = round(max(0.0, float(fiber_g)), 1)
+        if ingredients is not None:
+            row.ingredients_json = json.dumps(list(ingredients))
+        if logged_at is not None:
+            row.logged_at = parse_logged_at(logged_at, tz_name=tz_name, user_id=scoped_user_id)
+        session.flush()
+        return row.to_dict()
+
+
+def delete_meal_log(meal_id: str, user_id: str = "default_user") -> bool:
+    """Delete a user-owned MealLog by ID."""
+    parsed_id = parse_uuid(meal_id)
+    if parsed_id is None:
+        return False
+    scoped_user_id = _scope_user_id(user_id)
+    with get_db_session() as session:
+        row = (
+            session.query(MealLog)
+            .filter(and_(MealLog.id == parsed_id, MealLog.user_id == scoped_user_id))
+            .first()
+        )
+        if row is None:
+            return False
+        session.delete(row)
+        return True
+
+
+def modify_or_delete_wellness_entry(
+    *,
+    entry_type: str,
+    entry_id: str,
+    action: str,
+    user_id: str = "default_user",
+    updates: Optional[dict[str, Any]] = None,
+    tz_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Edit or delete a user-owned meal, workout, or health metric entry."""
+    norm_type = (entry_type or "").strip().lower()
+    norm_action = (action or "").strip().lower()
+    scoped_user_id = _scope_user_id(user_id)
+    payload = updates or {}
+
+    if norm_action not in ("edit", "update", "delete", "undo"):
+        return {"ok": False, "error": "action must be 'edit' or 'delete'."}
+
+    if norm_type in ("meal", "meal_log"):
+        if norm_action in ("delete", "undo"):
+            ok = delete_meal_log(entry_id, user_id=scoped_user_id)
+            return {"ok": ok, "entry_type": "meal", "entry_id": entry_id, "deleted": ok}
+        updated = update_meal_log(
+            entry_id,
+            user_id=scoped_user_id,
+            meal_name=payload.get("meal_name"),
+            meal_type=payload.get("meal_type"),
+            calories=payload.get("calories"),
+            protein_g=payload.get("protein_g"),
+            carbs_g=payload.get("carbs_g"),
+            fat_g=payload.get("fat_g"),
+            fiber_g=payload.get("fiber_g"),
+            ingredients=payload.get("ingredients"),
+            logged_at=payload.get("logged_at"),
+            tz_name=tz_name,
+        )
+        return {"ok": updated is not None, "entry_type": "meal", "entry": updated}
+
+    if norm_type in ("workout", "workout_session"):
+        if norm_action in ("delete", "undo"):
+            ok = delete_workout_session(entry_id, user_id=scoped_user_id)
+            return {"ok": ok, "entry_type": "workout", "entry_id": entry_id, "deleted": ok}
+        updated = update_workout_session(
+            entry_id,
+            user_id=scoped_user_id,
+            activity_type=payload.get("activity_type"),
+            duration_minutes=payload.get("duration_minutes"),
+            calories_burned=payload.get("calories_burned"),
+            distance_km=payload.get("distance_km"),
+            avg_heart_rate=payload.get("avg_heart_rate"),
+            notes=payload.get("notes"),
+            logged_at=payload.get("logged_at"),
+            tz_name=tz_name,
+        )
+        return {"ok": updated is not None, "entry_type": "workout", "entry": updated}
+
+    if norm_type in ("metric", "health_metric"):
+        if norm_action in ("delete", "undo"):
+            ok = delete_health_metric(entry_id, user_id=scoped_user_id)
+            return {"ok": ok, "entry_type": "metric", "entry_id": entry_id, "deleted": ok}
+        updated = update_health_metric(
+            entry_id,
+            user_id=scoped_user_id,
+            value=payload.get("value"),
+            unit=payload.get("unit"),
+            notes=payload.get("notes"),
+            logged_at=payload.get("logged_at"),
+            tz_name=tz_name,
+        )
+        return {"ok": updated is not None, "entry_type": "metric", "entry": updated}
+
+    return {"ok": False, "error": f"Unsupported entry_type '{entry_type}'."}
+
+
+def get_readiness_summary(
+    *,
+    user_id: str = "default_user",
+    target_date: Optional[date | str] = None,
+    tz_name: Optional[str] = None,
+) -> dict[str, Any]:
+    """Return Level 2 comprehensive physical readiness summary (sleep, hydration, HR, workouts, nutrition, conditions)."""
+    scoped_user_id = _scope_user_id(user_id)
+    profile = get_health_profile(user_id=scoped_user_id)
+    metrics_summary = get_health_metrics_summary(
+        user_id=scoped_user_id,
+        days=7,
+        target_date=target_date,
+        tz_name=tz_name,
+    )
+    nutrition = get_nutrition_summary(
+        user_id=scoped_user_id,
+        target_date=target_date,
+        tz_name=tz_name,
+    )
+    workouts = get_workout_summary(
+        user_id=scoped_user_id,
+        days=7,
+        tz_name=tz_name,
+    )
+    constraints = get_active_condition_constraints(user_id=scoped_user_id)
+    region = resolve_user_region(user_id=scoped_user_id, tz_name=tz_name)
+
+    water_target = (profile or {}).get("water_target_ml")
+    water_target_note = None
+    if water_target is None:
+        water_target = 2500
+        water_target_note = "general baseline (2500 ml) — not yet personalized in profile"
+
+    return {
+        "date": nutrition["date"],
+        "timezone": nutrition["timezone"],
+        "region": region,
+        "profile": profile,
+        "metrics": metrics_summary["metrics"],
+        "hydration": {
+            "today_ml": (metrics_summary["metrics"].get("water_ml") or {}).get("today_value", 0),
+            "target_ml": water_target,
+            "target_note": water_target_note,
+        },
+        "sleep": {
+            "today_hours": (metrics_summary["metrics"].get("sleep_hours") or {}).get("today_value"),
+            "target_hours": (profile or {}).get("sleep_target_hrs"),
+            "latest_quality": (metrics_summary["metrics"].get("sleep_quality") or {}).get("value"),
+        },
+        "nutrition": {
+            "totals": nutrition["totals"],
+            "targets": nutrition["targets"],
+            "remaining": nutrition["remaining"],
+            "meal_count": nutrition["meal_count"],
+        },
+        "workouts": {
+            "today_duration_minutes": workouts["today_duration_minutes"],
+            "today_calories_burned": workouts["today_calories_burned"],
+            "weekly_sessions": workouts["session_count"],
+            "weekly_active_days": workouts["active_days"],
+            "weekly_workout_days_target": workouts["weekly_workout_days_target"],
+            "weekly_duration_minutes": workouts["total_duration_minutes"],
+            "weekly_calories_burned": workouts["total_calories_burned"],
+        },
+        "conditions": constraints,
+    }
