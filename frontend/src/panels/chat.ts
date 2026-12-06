@@ -12,6 +12,7 @@ import {
   type ChatMessage,
 } from '../state';
 import { fetchBriefing, initBriefingSlot, isBriefingVisible } from './briefing';
+import { markHealthCacheDirty } from './health';
 
 let panelEl: HTMLElement | null = null;
 let messagesContainer: HTMLElement | null = null;
@@ -358,6 +359,7 @@ async function executeStreamAttempt(
 
     // Refresh proactive briefing in the background in case tasks changed
     void fetchBriefing(false);
+    markHealthCacheDirty();
   } catch (err) {
     const wasAborted =
       abortController.signal.aborted ||

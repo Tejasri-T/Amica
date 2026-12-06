@@ -1835,7 +1835,7 @@ async def create_wellness_meal_endpoint(
         user_id=user_id,
     )
     allergen_warning = alg_check["conflicts"] if alg_check["status"] == "unsafe" else None
-    meal, _ = create_meal_log(
+    meal, deduplicated = create_meal_log(
         user_id=user_id,
         meal_name=body.meal_name,
         meal_type=body.meal_type,
@@ -1850,7 +1850,11 @@ async def create_wellness_meal_endpoint(
         source=body.source,
         logged_at=body.logged_at,
     )
-    return {"meal": meal, "allergen_warning": allergen_warning}
+    return {
+        "meal": meal,
+        "allergen_warning": meal.get("allergen_warning") if deduplicated else allergen_warning,
+        "deduplicated": deduplicated,
+    }
 
 
 @app.patch("/wellness/meals/{meal_id}")

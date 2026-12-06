@@ -1003,24 +1003,36 @@ class TestMultiSkillGraphMigrationAndRest(HealthWellnessTestBase):
             self.assertEqual(client.patch(f"/wellness/metrics/{mid}", json={"value": 69.8}).json()["metric"]["value"], 69.8)
             self.assertEqual(client.delete(f"/wellness/metrics/{mid}").status_code, 200)
 
-            # Meals quick-log + summary
-            meal_res = client.post(
-                "/wellness/meals",
-                json={
-                    "meal_name": "2 Idlis & Sambar",
-                    "meal_type": "breakfast",
-                    "ingredients": ["idli", "sambar"],
-                    "calories": 250,
-                    "protein_g": 9.0,
-                    "carbs_g": 45.0,
-                    "fat_g": 3.5,
-                },
-            )
+            # Meals quick-log + idempotent quicklog:<uuid> deduplication + summary
+            qk = "quicklog:11111111-2222-4333-8444-555555555555"
+            meal_payload = {
+                "meal_name": "2 Idlis & Sambar",
+                "meal_type": "breakfast",
+                "ingredients": ["idli", "sambar"],
+                "calories": 250,
+                "protein_g": 9.0,
+                "carbs_g": 45.0,
+                "fat_g": 3.5,
+                "calculation_id": qk,
+            }
+            meal_res = client.post("/wellness/meals", json=meal_payload)
             self.assertEqual(meal_res.status_code, 201)
+            self.assertFalse(meal_res.json()["deduplicated"])
+            meal_dup = client.post("/wellness/meals", json=meal_payload)
+            self.assertEqual(meal_dup.status_code, 201)
+            self.assertTrue(meal_dup.json()["deduplicated"])
+            self.assertEqual(meal_dup.json()["meal"]["id"], meal_res.json()["meal"]["id"])
             self.assertEqual(
                 client.get("/wellness/nutrition/summary").json()["totals"]["calories"],
                 250,
             )
+
+            # Deleting the meal allows re-logging with the same or new key
+            del_res = client.delete(f"/wellness/meals/{meal_res.json()['meal']['id']}")
+            self.assertEqual(del_res.status_code, 200)
+            relog_res = client.post("/wellness/meals", json=meal_payload)
+            self.assertEqual(relog_res.status_code, 201)
+            self.assertFalse(relog_res.json()["deduplicated"])
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 export const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
 export const THREAD_STORAGE_KEY = 'amica_thread_id';
 export const DISMISSED_BRIEFING_KEY = 'amica_dismissed_briefing';
+export const WEIGHT_UNIT_STORAGE_KEY = 'amica_weight_unit';
+export const DISTANCE_UNIT_STORAGE_KEY = 'amica_distance_unit';
 
 export const MEMORY_CATEGORIES = [
   'preference',
@@ -13,7 +15,300 @@ export const MEMORY_CATEGORIES = [
   'fact',
 ] as const;
 
-export type TabId = 'chat' | 'tasks' | 'calendar' | 'memory' | 'settings';
+export type TabId = 'chat' | 'tasks' | 'calendar' | 'health' | 'memory' | 'settings';
+export type HealthSubTab = 'dashboard' | 'nutrition' | 'workouts';
+export type WeightUnit = 'kg' | 'lbs';
+export type DistanceUnit = 'km' | 'mi';
+
+export interface ResourceState<T> {
+  data: T | null;
+  loading: boolean;
+  error: string | null;
+  lastFetchedAt: number | null;
+}
+
+export interface WellnessProfile {
+  id: string;
+  user_id: string;
+  age: number | null;
+  sex: string | null;
+  height_cm: number | null;
+  activity_level: string | null;
+  goal: string | null;
+  dietary_preferences: string[];
+  allergies: string[];
+  water_target_ml: number | null;
+  sleep_target_hrs: number | null;
+  weekly_workout_days: number | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface ConditionConstraintTags {
+  nutrition_flags?: string[];
+  fitness_flags?: string[];
+  aqi_sensitivity?: string;
+  high_risk_clinical?: boolean;
+  rules_version?: string | null;
+}
+
+export interface UserCondition {
+  id: string;
+  user_id: string;
+  canonical_name: string;
+  condition_key: string | null;
+  icd10_code: string | null;
+  status: 'active' | 'resolved' | string;
+  severity: string | null;
+  notes: string | null;
+  constraint_tags: ConditionConstraintTags;
+  medlineplus_summary: string | null;
+  medlineplus_url: string | null;
+  cached_at: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface HealthMetric {
+  id: string;
+  user_id: string;
+  metric_type: string;
+  value: number;
+  unit: string;
+  measurement_type: string;
+  sleep_start: string | null;
+  sleep_end: string | null;
+  wake_date: string | null;
+  notes: string | null;
+  source: string;
+  logged_at: string | null;
+}
+
+export interface MetricTrendPoint {
+  date: string;
+  value: number;
+  unit: string;
+}
+
+export interface MetricTrend {
+  metric_type: string;
+  timezone: string;
+  days: number;
+  points: MetricTrendPoint[];
+}
+
+export interface DietPlanMeal {
+  meal_type?: string;
+  meal_name?: string;
+  ingredients?: string[];
+  calories?: number;
+  protein_g?: number;
+  carbs_g?: number;
+  fat_g?: number;
+  fiber_g?: number;
+  swaps?: unknown[];
+  notes?: string;
+}
+
+export interface DietPlan {
+  id: string;
+  user_id: string;
+  name: string;
+  goal: string | null;
+  target_calories: number | null;
+  target_protein_g: number | null;
+  target_carbs_g: number | null;
+  target_fat_g: number | null;
+  meals: DietPlanMeal[];
+  is_active: boolean;
+  active_from: string | null;
+  active_until: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+}
+
+export interface DietPlanResponse {
+  diet_plan: DietPlan | null;
+  history: DietPlan[];
+}
+
+export interface AllergenConflict {
+  ingredient?: string;
+  allergen?: string;
+  reason?: string;
+  [key: string]: unknown;
+}
+
+export interface MealLog {
+  id: string;
+  user_id: string;
+  meal_name: string;
+  meal_type: string;
+  ingredients: string[];
+  calories: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+  fiber_g: number;
+  allergen_warning: AllergenConflict[] | null;
+  calculation_id: string | null;
+  source: string;
+  logged_at: string | null;
+}
+
+export interface MacroTotals {
+  calories: number;
+  protein_g: number;
+  carbs_g: number;
+  fat_g: number;
+  fiber_g: number;
+}
+
+export interface MacroTargets {
+  plan_id: string;
+  plan_name: string;
+  calories: number | null;
+  protein_g: number | null;
+  carbs_g: number | null;
+  fat_g: number | null;
+}
+
+export interface MacroRemaining {
+  calories: number | null;
+  protein_g: number | null;
+  carbs_g: number | null;
+  fat_g: number | null;
+}
+
+export interface NutritionSummary {
+  date: string;
+  timezone: string;
+  meal_count: number;
+  totals: MacroTotals;
+  targets: MacroTargets | null;
+  remaining: MacroRemaining | null;
+  meals: MealLog[];
+}
+
+export interface WorkoutSession {
+  id: string;
+  user_id: string;
+  activity_type: string;
+  duration_minutes: number;
+  calories_burned: number | null;
+  estimated_with_default_weight: boolean;
+  avg_heart_rate: number | null;
+  max_heart_rate: number | null;
+  distance_km: number | null;
+  notes: string | null;
+  source: string;
+  logged_at: string | null;
+  ended_at: string | null;
+}
+
+export interface WorkoutDailyBucket {
+  date: string;
+  sessions: number;
+  duration_minutes: number;
+  calories_burned: number;
+}
+
+export interface WorkoutSummary {
+  days: number;
+  timezone: string;
+  session_count: number;
+  active_days: number;
+  weekly_workout_days_target: number | null;
+  total_duration_minutes: number;
+  total_calories_burned: number;
+  today_duration_minutes: number;
+  today_calories_burned: number;
+  daily_breakdown: WorkoutDailyBucket[];
+  sessions: WorkoutSession[];
+}
+
+export interface ContextMetricAgg {
+  aggregation: string;
+  value?: number;
+  today_value?: number;
+  unit: string;
+  logged_at?: string;
+  date?: string;
+  wake_date?: string;
+  count?: number;
+  count_today?: number;
+}
+
+export interface WellnessContext {
+  date: string;
+  timezone: string;
+  region: {
+    city: string | null;
+    country_code: string | null;
+    country_name: string | null;
+    timezone: string;
+    cuisine_region: string;
+    unit_system: string;
+    location_confidence: string;
+  };
+  profile: WellnessProfile | null;
+  metrics: Record<string, ContextMetricAgg>;
+  hydration: {
+    today_ml: number;
+    target_ml: number;
+    target_note: string | null;
+  };
+  sleep: {
+    today_hours: number | null;
+    target_hours: number | null;
+    latest_quality: number | null;
+  };
+  nutrition: {
+    totals: MacroTotals;
+    targets: MacroTargets | null;
+    remaining: MacroRemaining | null;
+    meal_count: number;
+  };
+  workouts: {
+    today_duration_minutes: number;
+    today_calories_burned: number;
+    weekly_sessions: number;
+    weekly_active_days: number;
+    weekly_workout_days_target: number | null;
+    weekly_duration_minutes: number;
+    weekly_calories_burned: number;
+  };
+  conditions: {
+    active_conditions: UserCondition[];
+    condition_names: string[];
+    nutrition_flags: string[];
+    fitness_flags: string[];
+    aqi_sensitivity: string;
+    high_risk_clinical: boolean;
+    high_risk_conditions: string[];
+  };
+}
+
+export interface HealthState {
+  activeSubTab: HealthSubTab;
+  metricTrendType: string;
+  metricTrendDays: number;
+  metricHistoryDays: number;
+  mealHistoryDays: number;
+  workoutDays: number;
+  weightUnit: WeightUnit;
+  distanceUnit: DistanceUnit;
+  cacheDirty: boolean;
+  context: ResourceState<WellnessContext>;
+  conditions: ResourceState<UserCondition[]>;
+  metrics: ResourceState<HealthMetric[]>;
+  metricTrend: ResourceState<MetricTrend>;
+  dietPlan: ResourceState<DietPlanResponse>;
+  meals: ResourceState<MealLog[]>;
+  nutritionSummary: ResourceState<NutritionSummary>;
+  workouts: ResourceState<WorkoutSession[]>;
+  workoutSummary: ResourceState<WorkoutSummary>;
+}
 
 export interface ChatMessage {
   role: 'user' | 'assistant';
@@ -103,6 +398,7 @@ export interface AppState {
   editingMemoryContent: string;
   editingMemoryCategory: string;
   memorySavingId: string | null;
+  health: HealthState;
 }
 
 export function generateThreadId(): string {
@@ -145,6 +441,49 @@ function getOrCreateThreadId(): string {
   return created;
 }
 
+function createResourceState<T>(): ResourceState<T> {
+  return {
+    data: null,
+    loading: false,
+    error: null,
+    lastFetchedAt: null,
+  };
+}
+
+function readWeightUnit(): WeightUnit {
+  return readStorage(WEIGHT_UNIT_STORAGE_KEY) === 'lbs' ? 'lbs' : 'kg';
+}
+
+function readDistanceUnit(): DistanceUnit {
+  return readStorage(DISTANCE_UNIT_STORAGE_KEY) === 'mi' ? 'mi' : 'km';
+}
+
+export function setWeightUnit(unit: WeightUnit): void {
+  state.health.weightUnit = unit;
+  writeStorage(WEIGHT_UNIT_STORAGE_KEY, unit);
+}
+
+export function setDistanceUnit(unit: DistanceUnit): void {
+  state.health.distanceUnit = unit;
+  writeStorage(DISTANCE_UNIT_STORAGE_KEY, unit);
+}
+
+export function kgToLbs(kg: number): number {
+  return Math.round(kg * 2.20462262 * 10) / 10;
+}
+
+export function lbsToKg(lbs: number): number {
+  return Math.round(lbs * 0.45359237 * 100) / 100;
+}
+
+export function kmToMiles(km: number): number {
+  return Math.round(km * 0.62137119 * 100) / 100;
+}
+
+export function milesToKm(mi: number): number {
+  return Math.round(mi * 1.609344 * 1000) / 1000;
+}
+
 export const state: AppState = {
   activeTab: 'chat',
   threadId: getOrCreateThreadId(),
@@ -169,6 +508,26 @@ export const state: AppState = {
   editingMemoryContent: '',
   editingMemoryCategory: 'preference',
   memorySavingId: null,
+  health: {
+    activeSubTab: 'dashboard',
+    metricTrendType: 'weight',
+    metricTrendDays: 30,
+    metricHistoryDays: 30,
+    mealHistoryDays: 7,
+    workoutDays: 30,
+    weightUnit: readWeightUnit(),
+    distanceUnit: readDistanceUnit(),
+    cacheDirty: false,
+    context: createResourceState<WellnessContext>(),
+    conditions: createResourceState<UserCondition[]>(),
+    metrics: createResourceState<HealthMetric[]>(),
+    metricTrend: createResourceState<MetricTrend>(),
+    dietPlan: createResourceState<DietPlanResponse>(),
+    meals: createResourceState<MealLog[]>(),
+    nutritionSummary: createResourceState<NutritionSummary>(),
+    workouts: createResourceState<WorkoutSession[]>(),
+    workoutSummary: createResourceState<WorkoutSummary>(),
+  },
 };
 
 export function getTimeString(): string {

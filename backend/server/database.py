@@ -43,6 +43,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, declarative_base, sessionmaker
 
 load_dotenv()
@@ -509,6 +510,14 @@ class MealLog(Base):
     __tablename__ = "meal_logs"
     __table_args__ = (
         Index("ix_meal_logs_user_logged_at", "user_id", "logged_at"),
+        Index(
+            "ix_meal_logs_user_calc_id",
+            "user_id",
+            "calculation_id",
+            unique=True,
+            sqlite_where=text("calculation_id IS NOT NULL"),
+            postgresql_where=text("calculation_id IS NOT NULL"),
+        ),
     )
 
     id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -579,8 +588,25 @@ def init_db() -> None:
     Base.metadata.create_all(bind=engine)
     _migrate_duration_column_if_needed()
     _migrate_task_phase_c_columns()
+    _migrate_meal_log_calc_id_index()
     _seed_existing_users()
     print("[OK] Database tables created/verified.")
+
+
+def _migrate_meal_log_calc_id_index() -> None:
+    """Idempotently ensure unique partial index on meal_logs (user_id, calculation_id)."""
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ix_meal_logs_user_calc_id "
+                    "ON meal_logs (user_id, calculation_id) "
+                    "WHERE calculation_id IS NOT NULL"
+                )
+            )
+    except Exception:
+        # Ignore if dialect or legacy rows disallow index creation during startup
+        pass
 
 
 def _seed_existing_users() -> None:
@@ -3528,6 +3554,19 @@ def create_meal_log(
         _ensure_user_exists(session, scoped_user_id)
 
         if clean_calc_id:
+            existing_by_calc = (
+                session.query(MealLog)
+                .filter(
+                    and_(
+                        MealLog.user_id == scoped_user_id,
+                        MealLog.calculation_id == clean_calc_id,
+                    )
+                )
+                .first()
+            )
+            if existing_by_calc is not None:
+                return existing_by_calc.to_dict(), True
+
             draft = (
                 session.query(MealCalculationDraft)
                 .filter(
@@ -3567,8 +3606,25 @@ def create_meal_log(
             source=(source or "chat").strip(),
             logged_at=resolved_logged_at,
         )
-        session.add(meal)
-        session.flush()
+        try:
+            with session.begin_nested():
+                session.add(meal)
+                session.flush()
+        except IntegrityError:
+            if clean_calc_id:
+                existing_by_calc = (
+                    session.query(MealLog)
+                    .filter(
+                        and_(
+                            MealLog.user_id == scoped_user_id,
+                            MealLog.calculation_id == clean_calc_id,
+                        )
+                    )
+                    .first()
+                )
+                if existing_by_calc is not None:
+                    return existing_by_calc.to_dict(), True
+            raise
 
         if clean_calc_id:
             draft = (
