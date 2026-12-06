@@ -3,6 +3,7 @@ import { clearChildren, el, setStaticSvg } from './dom';
 import { ICONS } from './icons';
 import { fetchBriefing } from './panels/briefing';
 import { fetchChatHistory, initChatPanel } from './panels/chat';
+import { initHealthPanel, leaveHealthPanel, openHealthPanel } from './panels/health';
 import { fetchMemories, initMemoryPanel } from './panels/memory';
 import { fetchSchedule, initSchedulePanel } from './panels/schedule';
 import {
@@ -31,7 +32,12 @@ function createSidebarItem(tab: TabId, iconSvg: string, label: string, id: strin
 }
 
 export function switchTab(tab: TabId): void {
+  const prevTab = state.activeTab;
   state.activeTab = tab;
+
+  if (prevTab === 'health' && tab !== 'health') {
+    leaveHealthPanel();
+  }
 
   for (const [key, navEl] of Object.entries(navItems)) {
     if (!navEl) continue;
@@ -47,6 +53,8 @@ export function switchTab(tab: TabId): void {
     void fetchTasks();
   } else if (tab === 'calendar') {
     void fetchSchedule();
+  } else if (tab === 'health') {
+    openHealthPanel();
   } else if (tab === 'memory') {
     void fetchMemories();
   } else if (tab === 'settings') {
@@ -109,7 +117,8 @@ function mountAppShell(): void {
     el('div', { className: 'sidebar-label', text: 'Navigation' }),
     createSidebarItem('chat', ICONS.chat, 'Chat', 'nav-chat'),
     createSidebarItem('tasks', ICONS.tasks, 'Tasks', 'nav-tasks'),
-    createSidebarItem('calendar', ICONS.calendar, 'Schedule', 'nav-calendar')
+    createSidebarItem('calendar', ICONS.calendar, 'Schedule', 'nav-calendar'),
+    createSidebarItem('health', ICONS.health, 'Health', 'nav-health')
   );
 
   const sysSection = el('div', { className: 'sidebar-section' });
@@ -129,6 +138,7 @@ function mountAppShell(): void {
       panel === 'chat' ||
       panel === 'tasks' ||
       panel === 'calendar' ||
+      panel === 'health' ||
       panel === 'memory' ||
       panel === 'settings'
     ) {
@@ -150,22 +160,25 @@ function mountAppShell(): void {
   const chatPanel = el('section', { className: 'hud-chat', id: 'panel-chat' });
   const tasksPanel = el('section', { className: 'hud-panel', id: 'panel-tasks' });
   const schedulePanel = el('section', { className: 'hud-panel', id: 'panel-schedule' });
+  const healthPanel = el('section', { className: 'hud-panel', id: 'panel-health' });
   const memoryPanel = el('section', { className: 'hud-panel', id: 'panel-memory' });
   const settingsPanel = el('section', { className: 'hud-panel', id: 'panel-settings' });
 
   panelContainers.chat = chatPanel;
   panelContainers.tasks = tasksPanel;
   panelContainers.calendar = schedulePanel;
+  panelContainers.health = healthPanel;
   panelContainers.memory = memoryPanel;
   panelContainers.settings = settingsPanel;
 
   initChatPanel(chatPanel);
   initTasksPanel(tasksPanel);
   initSchedulePanel(schedulePanel);
+  initHealthPanel(healthPanel);
   initMemoryPanel(memoryPanel);
   initSettingsPanel(settingsPanel, () => switchTab('chat'));
 
-  main.append(sidebar, chatPanel, tasksPanel, schedulePanel, memoryPanel, settingsPanel);
+  main.append(sidebar, chatPanel, tasksPanel, schedulePanel, healthPanel, memoryPanel, settingsPanel);
   app.append(header, main);
 
   switchTab('chat');
