@@ -487,6 +487,14 @@ export function renderMacroDoughnutChart(
   chartRegistry.set(chartKey, chart);
 }
 
+const HEATMAP_LEVEL_COLORS: Record<0 | 1 | 2 | 3 | 4, { bg: string; border: string }> = {
+  0: { bg: 'rgba(193, 209, 207, 0.12)', border: 'rgba(193, 209, 207, 0.24)' },
+  1: { bg: 'rgba(137, 157, 139, 0.32)', border: 'rgba(137, 157, 139, 0.7)' },
+  2: { bg: 'rgba(137, 157, 139, 0.55)', border: 'rgba(137, 157, 139, 0.9)' },
+  3: { bg: 'rgba(181, 206, 204, 0.65)', border: '#b5cecc' },
+  4: { bg: 'rgba(227, 238, 236, 0.85)', border: '#e3eeec' },
+};
+
 function getDurationIntensityLevel(minutes: number): 0 | 1 | 2 | 3 | 4 {
   if (minutes <= 0) return 0;
   if (minutes < 20) return 1;
@@ -499,8 +507,10 @@ export function renderWorkoutHeatmap(
   container: HTMLElement,
   summary: WorkoutSummary | null,
   days: number,
-  anchorDate?: string
+  anchorDate?: string,
+  chartKey = 'workout-heatmap-duration'
 ): void {
+  destroyChart(chartKey);
   clearChildren(container);
 
   const byDate = new Map<string, WorkoutDailyBucket>();
@@ -519,12 +529,27 @@ export function renderWorkoutHeatmap(
     attrs: { role: 'grid', 'aria-label': `Workout duration heatmap over ${days} days` },
   });
 
+  const labels: string[] = [];
+  const durations: number[] = [];
+  const sessionCounts: number[] = [];
+  const detailTexts: string[] = [];
+  const barBgColors: string[] = [];
+  const barBorderColors: string[] = [];
+
   for (const dateKey of dateKeys) {
     const bucket = byDate.get(dateKey);
     const minutes = bucket?.duration_minutes ?? 0;
     const sessions = bucket?.sessions ?? 0;
     const level = getDurationIntensityLevel(minutes);
-    const detailText = `${formatShortDate(dateKey)} (${dateKey}): ${sessions} session${sessions === 1 ? '' : 's'}, ${minutes} min`;
+    const shortDate = formatShortDate(dateKey);
+    const detailText = `${shortDate} (${dateKey}): ${sessions} session${sessions === 1 ? '' : 's'}, ${minutes} min`;
+
+    labels.push(shortDate);
+    durations.push(minutes);
+    sessionCounts.push(sessions);
+    detailTexts.push(detailText);
+    barBgColors.push(HEATMAP_LEVEL_COLORS[level].bg);
+    barBorderColors.push(HEATMAP_LEVEL_COLORS[level].border);
 
     const cell = el('div', {
       className: `health-heatmap-cell level-${level}`,
@@ -539,7 +564,7 @@ export function renderWorkoutHeatmap(
       cell.appendChild(
         el('span', {
           className: 'health-heatmap-cell-label',
-          text: `${formatShortDate(dateKey).split(' ')[0]} ${dateKey.slice(8)}`,
+          text: `${shortDate.split(' ')[0]} ${dateKey.slice(8)}`,
         })
       );
     }
@@ -563,7 +588,87 @@ export function renderWorkoutHeatmap(
     el('span', { text: '75m+' })
   );
 
-  container.append(grid, el('div', { className: 'health-heatmap-footer' }));
-  const footer = container.lastElementChild as HTMLElement;
+  const footer = el('div', { className: 'health-heatmap-footer' });
   footer.append(readout, scaleLegend);
+
+  const totalMinutes = durations.reduce((acc, v) => acc + v, 0);
+  const chartWrap = el('div', { className: 'health-heatmap-chart-wrap' });
+  const canvas = el('canvas', {
+    attrs: {
+      role: 'img',
+      'aria-label': `Daily workout duration bar chart over ${days} days totaling ${totalMinutes} minutes`,
+    },
+  });
+  chartWrap.appendChild(canvas);
+
+  container.append(grid, footer, chartWrap);
+
+  const chart = new Chart(canvas, {
+    type: 'bar',
+    data: {
+      labels,
+      datasets: [
+        {
+          label: 'Duration (min)',
+          data: durations,
+          backgroundColor: barBgColors,
+          borderColor: barBorderColors,
+          borderWidth: 1,
+          borderRadius: 4,
+          maxBarThickness: days <= 7 ? 28 : 12,
+        },
+      ],
+    },
+    options: {
+      responsive: true,
+      maintainAspectRatio: false,
+      onHover: (_event, elements) => {
+        if (elements.length > 0) {
+          const idx = elements[0].index;
+          if (detailTexts[idx]) {
+            readout.textContent = detailTexts[idx];
+          }
+        }
+      },
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          backgroundColor: '#171f22',
+          borderColor: 'rgba(181, 206, 204, 0.3)',
+          borderWidth: 1,
+          titleColor: HUD_COLORS.ice,
+          bodyColor: HUD_COLORS.slate,
+          callbacks: {
+            label: (ctx) => {
+              const idx = ctx.dataIndex;
+              const sessions = sessionCounts[idx] ?? 0;
+              return `${ctx.parsed.y} min (${sessions} session${sessions === 1 ? '' : 's'})`;
+            },
+          },
+        },
+      },
+      scales: {
+        x: {
+          ticks: {
+            color: HUD_COLORS.steel,
+            maxTicksLimit: days <= 7 ? 7 : 8,
+            font: { size: 10 },
+          },
+          grid: { display: false },
+        },
+        y: {
+          beginAtZero: true,
+          suggestedMax: 30,
+          ticks: {
+            color: HUD_COLORS.steel,
+            maxTicksLimit: 4,
+            font: { size: 10 },
+            callback: (val) => `${val}m`,
+          },
+          grid: { color: HUD_COLORS.grid },
+        },
+      },
+    },
+  });
+  chartRegistry.set(chartKey, chart);
 }
