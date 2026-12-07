@@ -2,6 +2,12 @@ import { clearChildren, el, setStaticSvg } from '../dom';
 import { ICONS } from '../icons';
 import { attachStreamingCursor, renderMarkdownInto } from '../markdown';
 import {
+  AudioRecorderController,
+  formatElapsedSeconds,
+  getVoiceSupportStatus,
+  mergeTranscriptIntoDraft,
+} from '../services/transcription';
+import {
   API_BASE,
   THREAD_STORAGE_KEY,
   generateRequestId,
@@ -20,10 +26,15 @@ let briefingSlot: HTMLElement | null = null;
 let errorSlot: HTMLElement | null = null;
 let msgCountEl: HTMLElement | null = null;
 let chatInputEl: HTMLInputElement | null = null;
+let micBtnEl: HTMLButtonElement | null = null;
 let sendBtnEl: HTMLButtonElement | null = null;
+let voiceBarSlot: HTMLElement | null = null;
+let voiceErrorSlot: HTMLElement | null = null;
 let newChatBtnEl: HTMLButtonElement | null = null;
 let refreshBriefingBtnEl: HTMLButtonElement | null = null;
 let activeAbortController: AbortController | null = null;
+let voiceRecorder: AudioRecorderController | null = null;
+let pagehideBound = false;
 
 function scrollToBottom(): void {
   if (messagesContainer) {
@@ -31,15 +42,135 @@ function scrollToBottom(): void {
   }
 }
 
+function isVoiceBusy(): boolean {
+  return (
+    state.voiceState === 'REQUESTING_PERMISSION' ||
+    state.voiceState === 'RECORDING' ||
+    state.voiceState === 'FINALIZING' ||
+    state.voiceState === 'TRANSCRIBING'
+  );
+}
+
+function renderVoiceBar(): void {
+  if (!voiceBarSlot) return;
+  clearChildren(voiceBarSlot);
+
+  const vs = state.voiceState;
+  if (
+    vs !== 'REQUESTING_PERMISSION' &&
+    vs !== 'RECORDING' &&
+    vs !== 'FINALIZING' &&
+    vs !== 'TRANSCRIBING'
+  ) {
+    voiceBarSlot.style.display = 'none';
+    return;
+  }
+
+  const bar = el('div', { className: 'voice-recording-bar' });
+  const statusWrap = el('div', { className: 'voice-recording-status' });
+  const dot = el('span', {
+    className: vs === 'RECORDING' ? 'voice-recording-dot is-live' : 'voice-recording-dot',
+  });
+
+  let statusText = 'REQUESTING MICROPHONE...';
+  if (vs === 'RECORDING') {
+    statusText = `RECORDING · ${formatElapsedSeconds(state.voiceElapsedSeconds)}`;
+  } else if (vs === 'FINALIZING') {
+    statusText = 'FINALIZING AUDIO...';
+  } else if (vs === 'TRANSCRIBING') {
+    statusText = 'TRANSCRIBING...';
+  }
+
+  statusWrap.append(dot, el('span', { className: 'voice-recording-label', text: statusText }));
+
+  const cancelBtn = el('button', {
+    className: 'voice-cancel-btn',
+    id: 'voice-cancel-btn',
+    text: 'CANCEL',
+    title: 'Discard voice recording',
+    attrs: { type: 'button', 'data-action': 'cancel-voice' },
+  });
+
+  bar.append(statusWrap, cancelBtn);
+  voiceBarSlot.appendChild(bar);
+  voiceBarSlot.style.display = 'block';
+}
+
+function renderVoiceErrorBanner(): void {
+  if (!voiceErrorSlot) return;
+  clearChildren(voiceErrorSlot);
+
+  if (!state.voiceError) {
+    voiceErrorSlot.style.display = 'none';
+    return;
+  }
+
+  const banner = el('div', { className: 'voice-error-banner' });
+  const msgEl = el('span', { className: 'voice-error-text', text: state.voiceError });
+  const dismissBtn = el('button', {
+    className: 'stream-dismiss-btn',
+    text: 'DISMISS',
+    attrs: { type: 'button', 'data-action': 'dismiss-voice-error' },
+  });
+  banner.append(msgEl, dismissBtn);
+  voiceErrorSlot.appendChild(banner);
+  voiceErrorSlot.style.display = 'block';
+}
+
 function updateHeaderControls(): void {
+  const voiceBusy = isVoiceBusy();
+  const vs = state.voiceState;
+
   if (msgCountEl) {
     msgCountEl.textContent = `${state.messages.length} MESSAGES`;
   }
   if (chatInputEl) {
-    chatInputEl.disabled = state.historyLoading;
-    chatInputEl.placeholder = state.historyLoading
-      ? 'Restoring conversation history...'
-      : 'Enter your message...';
+    chatInputEl.disabled = state.historyLoading || voiceBusy;
+    if (state.historyLoading) {
+      chatInputEl.placeholder = 'Restoring conversation history...';
+    } else if (vs === 'RECORDING') {
+      chatInputEl.placeholder = 'Listening... click stop when finished';
+    } else if (vs === 'TRANSCRIBING' || vs === 'FINALIZING') {
+      chatInputEl.placeholder = 'Transcribing voice message...';
+    } else if (vs === 'REQUESTING_PERMISSION') {
+      chatInputEl.placeholder = 'Waiting for microphone permission...';
+    } else {
+      chatInputEl.placeholder = 'Enter your message...';
+    }
+  }
+  if (micBtnEl) {
+    const support = getVoiceSupportStatus();
+    const isRecording = vs === 'RECORDING';
+    const isTranscribing = vs === 'TRANSCRIBING' || vs === 'FINALIZING';
+    const isRequesting = vs === 'REQUESTING_PERMISSION';
+
+    micBtnEl.classList.toggle('is-recording', isRecording);
+    micBtnEl.classList.toggle('is-transcribing', isTranscribing || isRequesting);
+
+    const nextMode = isRecording ? 'stop' : 'mic';
+    if (micBtnEl.dataset.iconMode !== nextMode) {
+      micBtnEl.dataset.iconMode = nextMode;
+      setStaticSvg(micBtnEl, isRecording ? ICONS.stop : ICONS.mic);
+    }
+
+    const label = !support.supported
+      ? support.reason || 'Voice input unsupported'
+      : isRecording
+        ? 'Stop recording and transcribe'
+        : isTranscribing
+          ? 'Transcribing audio...'
+          : isRequesting
+            ? 'Requesting microphone permission...'
+            : 'Record voice message';
+
+    micBtnEl.title = label;
+    micBtnEl.setAttribute('aria-label', label);
+    micBtnEl.disabled =
+      !support.supported ||
+      state.historyLoading ||
+      state.isStreaming ||
+      isTranscribing ||
+      isRequesting;
   }
   if (sendBtnEl) {
     const nextAction = state.isStreaming ? 'stop-stream' : 'send-chat';
@@ -51,12 +182,16 @@ function updateHeaderControls(): void {
       sendBtnEl.setAttribute('aria-label', label);
       setStaticSvg(sendBtnEl, state.isStreaming ? ICONS.stop : ICONS.send);
     }
-    sendBtnEl.disabled = state.isStreaming ? false : state.historyLoading;
+    sendBtnEl.disabled = state.isStreaming ? false : state.historyLoading || voiceBusy;
   }
-  if (newChatBtnEl) newChatBtnEl.disabled = state.isStreaming || state.historyLoading;
+  if (newChatBtnEl) {
+    newChatBtnEl.disabled = state.isStreaming || state.historyLoading || voiceBusy;
+  }
   if (refreshBriefingBtnEl) {
     refreshBriefingBtnEl.style.display = isBriefingVisible() ? 'none' : 'inline-flex';
   }
+  renderVoiceBar();
+  renderVoiceErrorBanner();
 }
 
 function createMessageElement(msg: ChatMessage): HTMLElement {
@@ -568,6 +703,11 @@ export function initChatPanel(container: HTMLElement): void {
 
   // Input area
   const inputArea = el('div', { className: 'chat-input-area' });
+  voiceErrorSlot = el('div', { className: 'voice-error-slot', id: 'voice-error-slot' });
+  voiceErrorSlot.style.display = 'none';
+  voiceBarSlot = el('div', { className: 'voice-recording-slot', id: 'voice-recording-slot' });
+  voiceBarSlot.style.display = 'none';
+
   const wrapper = el('div', { className: 'chat-input-wrapper' });
   chatInputEl = el('input', {
     className: 'chat-input',
@@ -578,6 +718,15 @@ export function initChatPanel(container: HTMLElement): void {
       autocomplete: 'off',
     },
   });
+  micBtnEl = el('button', {
+    className: 'chat-mic-btn',
+    id: 'mic-btn',
+    title: 'Record voice message',
+    attrs: { type: 'button', 'data-action': 'toggle-voice', 'aria-label': 'Record voice message' },
+  });
+  setStaticSvg(micBtnEl, ICONS.mic);
+  micBtnEl.dataset.iconMode = 'mic';
+
   sendBtnEl = el('button', {
     className: 'chat-send-btn',
     id: 'send-btn',
@@ -585,19 +734,59 @@ export function initChatPanel(container: HTMLElement): void {
     attrs: { type: 'button', 'data-action': 'send-chat', 'aria-label': 'Send message' },
   });
   setStaticSvg(sendBtnEl, ICONS.send);
-  wrapper.append(chatInputEl, sendBtnEl);
+  wrapper.append(chatInputEl, micBtnEl, sendBtnEl);
 
   const hint = el('div', {
     className: 'chat-input-hint',
-    text: 'PRESS ENTER TO SEND · POWERED BY LANGGRAPH',
+    text: 'PRESS ENTER TO SEND · CLICK MIC FOR VOICE · POWERED BY LANGGRAPH',
   });
-  inputArea.append(wrapper, hint);
+  inputArea.append(voiceErrorSlot, voiceBarSlot, wrapper, hint);
 
   panelEl.append(header, briefingSlot, messagesContainer, errorSlot, inputArea);
 
+  voiceRecorder?.dispose();
+  voiceRecorder = new AudioRecorderController({
+    callbacks: {
+      onStateChange: (nextState, err) => {
+        state.voiceState = nextState;
+        state.voiceError = err ?? null;
+        updateHeaderControls();
+      },
+      onElapsed: (seconds) => {
+        state.voiceElapsedSeconds = seconds;
+        renderVoiceBar();
+      },
+      onTranscript: (result) => {
+        const clean = result.text.trim();
+        if (!clean) {
+          state.voiceError = 'No speech detected in recording.';
+          updateHeaderControls();
+          return;
+        }
+        state.voiceError = null;
+        if (state.voiceAutoSend) {
+          void sendChatMessage(clean);
+        } else if (chatInputEl) {
+          chatInputEl.value = mergeTranscriptIntoDraft(chatInputEl.value, clean);
+          updateHeaderControls();
+          chatInputEl.focus();
+          const endPos = chatInputEl.value.length;
+          chatInputEl.setSelectionRange(endPos, endPos);
+        }
+      },
+    },
+  });
+
+  if (!pagehideBound && typeof window !== 'undefined') {
+    pagehideBound = true;
+    window.addEventListener('pagehide', () => {
+      voiceRecorder?.dispose();
+    });
+  }
+
   // Attach listeners ONCE on panel root and input
   chatInputEl.addEventListener('keydown', (event: KeyboardEvent) => {
-    if (event.key === 'Enter' && !event.shiftKey && !state.isStreaming) {
+    if (event.key === 'Enter' && !event.shiftKey && !state.isStreaming && !isVoiceBusy()) {
       event.preventDefault();
       void sendChatMessage();
     }
@@ -618,6 +807,23 @@ export function initChatPanel(container: HTMLElement): void {
     const action = target.dataset.action;
     if (action === 'send-chat') {
       void sendChatMessage();
+    } else if (action === 'toggle-voice') {
+      if (!voiceRecorder || state.isStreaming || state.historyLoading) return;
+      state.voiceError = null;
+      if (voiceRecorder.getState() === 'RECORDING') {
+        void voiceRecorder.stop();
+      } else if (
+        voiceRecorder.getState() === 'IDLE' ||
+        voiceRecorder.getState() === 'ERROR'
+      ) {
+        void voiceRecorder.start();
+      }
+    } else if (action === 'cancel-voice') {
+      voiceRecorder?.cancel();
+    } else if (action === 'dismiss-voice-error') {
+      state.voiceError = null;
+      voiceRecorder?.dismissError();
+      updateHeaderControls();
     } else if (action === 'stop-stream') {
       activeAbortController?.abort();
     } else if (action === 'new-chat') {
