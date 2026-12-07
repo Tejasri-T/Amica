@@ -2721,6 +2721,14 @@ body {
   border: 1px solid rgba(193, 209, 207, 0.14);
 }
 
+.health-heatmap-chart-wrap {
+  position: relative;
+  width: 100%;
+  height: 144px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(193, 209, 207, 0.08);
+}
+
 /* ---- Profile, Lists, Forms & Progress Bars ---- */
 .health-kv-grid {
   display: grid;

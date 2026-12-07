@@ -11,7 +11,7 @@ import {
   state,
   type WorkoutSession,
 } from '../../state';
-import { renderWorkoutHeatmap } from './charts';
+import { destroyChart, renderWorkoutHeatmap } from './charts';
 
 export interface WorkoutsCallbacks {
   refreshWorkoutSummary: () => void;
@@ -183,6 +183,7 @@ function renderStatsAndHeatmap(
       );
       statsSlot.appendChild(skel);
     }
+    destroyChart('workouts-workout-duration');
     clearChildren(heatmapBody);
     heatmapBody.appendChild(el('div', { className: 'health-muted-text', text: 'Loading heatmap...' }));
     return;
@@ -192,6 +193,7 @@ function renderStatsAndHeatmap(
     const errWrap = el('div', { className: 'health-card health-overview-error' });
     errWrap.appendChild(createInlineErrorBanner(res.error, cb.refreshWorkoutSummary));
     statsSlot.appendChild(errWrap);
+    destroyChart('workouts-workout-duration');
     clearChildren(heatmapBody);
     heatmapBody.appendChild(createInlineErrorBanner(res.error, cb.refreshWorkoutSummary));
     return;
@@ -254,7 +256,7 @@ function renderStatsAndHeatmap(
   statsSlot.append(sessionsCard, activeCard, durCard, burnCard);
 
   const anchorDate = state.health.context.data?.date;
-  renderWorkoutHeatmap(heatmapBody, summary, days, anchorDate);
+  renderWorkoutHeatmap(heatmapBody, summary, days, anchorDate, 'workouts-workout-duration');
 }
 
 function renderWorkoutHistory(slot: HTMLElement, cb: WorkoutsCallbacks): void {

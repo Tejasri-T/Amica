@@ -1196,7 +1196,13 @@ export function renderDashboardSubTab(
       anchorDate,
       cb.refreshWorkoutsSummary
     );
-    renderWorkoutHeatmap(s.heatmapBody, state.health.workoutSummary.data, 7, anchorDate);
+    renderWorkoutHeatmap(
+      s.heatmapBody,
+      state.health.workoutSummary.data,
+      7,
+      anchorDate,
+      'dashboard-workout-duration'
+    );
   }
 
   if (renderAll || changedSection === 'metrics') {
