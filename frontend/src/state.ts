@@ -1,8 +1,9 @@
-export const API_BASE = import.meta.env.VITE_API_BASE || 'http://localhost:8000';
+export const API_BASE = import.meta.env?.VITE_API_BASE || 'http://localhost:8000';
 export const THREAD_STORAGE_KEY = 'amica_thread_id';
 export const DISMISSED_BRIEFING_KEY = 'amica_dismissed_briefing';
 export const WEIGHT_UNIT_STORAGE_KEY = 'amica_weight_unit';
 export const DISTANCE_UNIT_STORAGE_KEY = 'amica_distance_unit';
+export const VOICE_AUTO_SEND_STORAGE_KEY = 'amica_voice_auto_send';
 
 export const MEMORY_CATEGORIES = [
   'preference',
@@ -19,6 +20,13 @@ export type TabId = 'chat' | 'tasks' | 'calendar' | 'health' | 'memory' | 'setti
 export type HealthSubTab = 'dashboard' | 'nutrition' | 'workouts';
 export type WeightUnit = 'kg' | 'lbs';
 export type DistanceUnit = 'km' | 'mi';
+export type VoiceRecordingState =
+  | 'IDLE'
+  | 'REQUESTING_PERMISSION'
+  | 'RECORDING'
+  | 'FINALIZING'
+  | 'TRANSCRIBING'
+  | 'ERROR';
 
 export interface ResourceState<T> {
   data: T | null;
@@ -398,6 +406,10 @@ export interface AppState {
   editingMemoryContent: string;
   editingMemoryCategory: string;
   memorySavingId: string | null;
+  voiceAutoSend: boolean;
+  voiceState: VoiceRecordingState;
+  voiceError: string | null;
+  voiceElapsedSeconds: number;
   health: HealthState;
 }
 
@@ -468,6 +480,15 @@ export function setDistanceUnit(unit: DistanceUnit): void {
   writeStorage(DISTANCE_UNIT_STORAGE_KEY, unit);
 }
 
+function readVoiceAutoSend(): boolean {
+  return readStorage(VOICE_AUTO_SEND_STORAGE_KEY) === 'true';
+}
+
+export function setVoiceAutoSend(enabled: boolean): void {
+  state.voiceAutoSend = enabled;
+  writeStorage(VOICE_AUTO_SEND_STORAGE_KEY, enabled ? 'true' : 'false');
+}
+
 export function kgToLbs(kg: number): number {
   return Math.round(kg * 2.20462262 * 10) / 10;
 }
@@ -508,6 +529,10 @@ export const state: AppState = {
   editingMemoryContent: '',
   editingMemoryCategory: 'preference',
   memorySavingId: null,
+  voiceAutoSend: readVoiceAutoSend(),
+  voiceState: 'IDLE',
+  voiceError: null,
+  voiceElapsedSeconds: 0,
   health: {
     activeSubTab: 'dashboard',
     metricTrendType: 'weight',

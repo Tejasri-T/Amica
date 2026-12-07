@@ -979,3 +979,14 @@ class LLMRouterRegistry:
             "quota_groups_reset": groups_reset,
             "models_reset": models_reset,
         }
+
+    def get_active_secrets(self, provider: str) -> list[str]:
+        """Return active (non-disabled) secrets for a provider for internal service use."""
+        norm = (provider or "").strip().lower()
+        with self._lock:
+            states = self._keys_by_provider.get(norm, [])
+            return [
+                ks.config.secret
+                for ks in states
+                if ks.status != "disabled_invalid" and ks.config.secret
+            ]

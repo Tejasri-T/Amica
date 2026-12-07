@@ -1,5 +1,9 @@
 import { clearChildren, createPanelHeader, el } from '../dom';
-import { API_BASE, state } from '../state';
+import {
+  fetchTranscriptionStatus as fetchSttStatus,
+  type TranscriptionStatus,
+} from '../services/transcription';
+import { API_BASE, setVoiceAutoSend, state } from '../state';
 import { clearCurrentThreadContext, startNewConversation } from './chat';
 
 let panelEl: HTMLElement | null = null;
@@ -58,6 +62,10 @@ let llmStatus: LlmStatusSnapshot | null = null;
 let llmLoading = false;
 let llmBusy = false;
 let llmFeedback: string | null = null;
+
+let sttStatus: TranscriptionStatus | null = null;
+let sttLoading = false;
+let sttError: string | null = null;
 
 const PROVIDERS = ['google', 'openai', 'groq', 'anthropic', 'openai_compatible'] as const;
 
@@ -382,6 +390,77 @@ function renderLlmRouletteCard(): HTMLElement {
   return card;
 }
 
+function renderVoiceInputCard(): HTMLElement {
+  const card = el('div', { className: 'settings-card', id: 'settings-voice-card' });
+
+  const headerRow = el('div', { className: 'llm-card-header' });
+  const titleWrap = el('div');
+  titleWrap.append(
+    el('div', { className: 'settings-card-title', text: 'Voice Input (Speech-to-Text)' }),
+    el('div', {
+      className: 'settings-card-desc',
+      text: 'Uses Groq Whisper (GROQ_API_KEY / GROQ_API_KEYS or a runtime groq key above) to transcribe microphone recordings.',
+    })
+  );
+
+  const badgeText = sttLoading
+    ? 'CHECKING...'
+    : sttStatus
+      ? sttStatus.ready
+        ? 'READY'
+        : 'NOT CONFIGURED'
+      : 'UNKNOWN';
+  const badgeClass = sttStatus?.ready
+    ? 'settings-health-badge health-online'
+    : sttError
+      ? 'settings-health-badge health-error'
+      : 'settings-health-badge';
+  headerRow.append(titleWrap, el('span', { className: badgeClass, text: badgeText }));
+  card.appendChild(headerRow);
+
+  if (sttStatus) {
+    const pills = el('div', { className: 'llm-metrics-row' });
+    pills.append(
+      el('span', { className: 'llm-metric-pill', text: `PROVIDER: ${sttStatus.provider}` }),
+      el('span', { className: 'llm-metric-pill', text: `MODEL: ${sttStatus.model}` }),
+      el('span', {
+        className: 'llm-metric-pill',
+        text: `MAX SIZE: ${sttStatus.max_file_size_mb} MB`,
+      })
+    );
+    card.appendChild(pills);
+  }
+
+  const toggleRow = el('label', {
+    className: 'settings-toggle-row',
+    attrs: { for: 'voice-auto-send-toggle' },
+  });
+  const checkbox = el('input', {
+    className: 'settings-checkbox',
+    id: 'voice-auto-send-toggle',
+    attrs: { type: 'checkbox' },
+  });
+  checkbox.checked = state.voiceAutoSend;
+
+  const toggleTextWrap = el('div', { className: 'settings-toggle-text' });
+  toggleTextWrap.append(
+    el('span', { className: 'settings-toggle-title', text: 'Auto-send voice transcripts' }),
+    el('span', {
+      className: 'settings-toggle-sub',
+      text: 'When disabled, transcribed speech is placed into the chat box for review before sending.',
+    })
+  );
+
+  toggleRow.append(checkbox, toggleTextWrap);
+  card.appendChild(toggleRow);
+
+  if (sttError) {
+    card.appendChild(el('div', { className: 'settings-feedback', text: sttError }));
+  }
+
+  return card;
+}
+
 export function renderSettingsPanel(): void {
   if (!panelEl) return;
   const prevContent = panelEl.querySelector<HTMLElement>('.panel-content');
@@ -488,7 +567,7 @@ export function renderSettingsPanel(): void {
     el('div', { className: 'settings-feedback', text: healthState.message })
   );
 
-  grid.append(threadCard, healthCard, renderLlmRouletteCard());
+  grid.append(threadCard, healthCard, renderVoiceInputCard(), renderLlmRouletteCard());
   content.appendChild(grid);
   panelEl.appendChild(content);
 
@@ -533,6 +612,23 @@ export async function runBackendHealthCheck(): Promise<void> {
       err instanceof Error ? `Check failed: ${err.message}` : 'Backend unreachable.';
   }
   renderSettingsPanel();
+}
+
+export async function fetchTranscriptionStatus(): Promise<void> {
+  sttLoading = true;
+  sttError = null;
+  renderSettingsPanel();
+  try {
+    sttStatus = await fetchSttStatus();
+  } catch (err) {
+    sttError =
+      err instanceof Error
+        ? `Failed to load transcription status: ${err.message}`
+        : 'Failed to load transcription status.';
+  } finally {
+    sttLoading = false;
+    renderSettingsPanel();
+  }
 }
 
 export async function fetchLlmStatus(): Promise<void> {
@@ -714,6 +810,11 @@ export function initSettingsPanel(
 
   panelEl.addEventListener('change', (event) => {
     const target = event.target as HTMLElement | null;
+    if (target?.id === 'voice-auto-send-toggle') {
+      const inputEl = target as HTMLInputElement;
+      setVoiceAutoSend(inputEl.checked);
+      return;
+    }
     if (target?.id === 'llm-strategy-select' && llmStatus) {
       const selectEl = target as HTMLSelectElement;
       const newStrategy = selectEl.value === 'round_robin' ? 'round_robin' : 'priority';

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import anyio
+import contextlib
 import hashlib
 import json
 import logging
@@ -16,7 +17,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Literal, Optional
 
-from fastapi import BackgroundTasks, Body, Depends, FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, Body, Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -84,6 +85,12 @@ from memory_tools import (
     run_background_memory_extraction,
 )
 from skills import _validate_meal_ingredients_impl
+from transcription import (
+    TranscriptionError,
+    TranscriptionErrorCategory,
+    TranscriptionRequest,
+    get_transcription_service,
+)
 from wellness_lookup import lookup_activity_met, lookup_health_condition_data
 
 logger = logging.getLogger("amica.api")
@@ -734,6 +741,14 @@ class CooldownResetRequest(BaseModel):
     include_disabled: bool = False
 
 
+class TranscribeResponse(BaseModel):
+    text: str
+    provider: str
+    model: str
+    language: Optional[str] = None
+    duration_seconds: Optional[float] = None
+
+
 # ---------------------------------------------------------------------------
 # Health & Info Routes
 # ---------------------------------------------------------------------------
@@ -751,11 +766,116 @@ async def root():
 @app.get("/health")
 async def health():
     llm_health = get_router_registry().get_health_summary()
+    transcription_ready = False
+    try:
+        transcription_ready = get_transcription_service().is_ready()
+    except Exception:
+        logger.warning("Transcription readiness check failed", exc_info=True)
     return {
         "status": "healthy",
         "timestamp": _iso_now(),
         **llm_health,
+        "transcription_ready": transcription_ready,
     }
+
+
+@app.get("/transcription/status")
+async def transcription_status(user_id: str = Depends(get_current_user_id)):
+    """Return masked speech-to-text configuration and readiness status."""
+    try:
+        return get_transcription_service().get_status()
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+
+_TRANSCRIPTION_ERROR_STATUS_MAP: dict[TranscriptionErrorCategory, int] = {
+    TranscriptionErrorCategory.CONFIGURATION: 503,
+    TranscriptionErrorCategory.AUTHENTICATION: 502,
+    TranscriptionErrorCategory.INVALID_REQUEST: 400,
+    TranscriptionErrorCategory.PAYLOAD_TOO_LARGE: 413,
+    TranscriptionErrorCategory.RATE_LIMIT: 429,
+    TranscriptionErrorCategory.QUOTA_EXHAUSTED: 429,
+    TranscriptionErrorCategory.TIMEOUT: 504,
+    TranscriptionErrorCategory.PROVIDER_UNAVAILABLE: 502,
+    TranscriptionErrorCategory.UNKNOWN: 502,
+}
+
+
+@app.post("/transcribe", response_model=TranscribeResponse)
+async def transcribe_audio(
+    raw_request: Request,
+    file: UploadFile = File(...),
+    language: Optional[str] = Form(None),
+    prompt: Optional[str] = Form(None),
+    user_id: str = Depends(get_current_user_id),
+):
+    """Transcribe an uploaded audio clip using Groq Whisper."""
+    try:
+        service = get_transcription_service()
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
+
+    max_bytes = service.config.max_file_size_bytes
+    chunk_size = 64 * 1024
+    buffer = bytearray()
+    try:
+        while True:
+            chunk = await file.read(chunk_size)
+            if not chunk:
+                break
+            buffer.extend(chunk)
+            if len(buffer) > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Audio file exceeds maximum size of {service.config.max_file_size_mb} MB.",
+                )
+    finally:
+        await file.close()
+
+    req_payload = TranscriptionRequest(
+        audio_bytes=bytes(buffer),
+        filename=file.filename or "recording.webm",
+        content_type=file.content_type or "application/octet-stream",
+        language=language,
+        prompt=prompt,
+    )
+
+    transcribe_task = asyncio.create_task(service.transcribe(req_payload))
+
+    async def _watch_disconnect() -> None:
+        while not transcribe_task.done():
+            await asyncio.sleep(0.15)
+            try:
+                if await raw_request.is_disconnected():
+                    transcribe_task.cancel()
+                    return
+            except Exception:
+                return
+
+    watcher_task = asyncio.create_task(_watch_disconnect())
+    try:
+        result = await transcribe_task
+    except asyncio.CancelledError:
+        raise HTTPException(status_code=499, detail="Client disconnected during transcription.")
+    except TranscriptionError as exc:
+        status_code = _TRANSCRIPTION_ERROR_STATUS_MAP.get(exc.category, 502)
+        raise HTTPException(status_code=status_code, detail=exc.message)
+    finally:
+        watcher_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await watcher_task
+        if not transcribe_task.done():
+            transcribe_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await transcribe_task
+
+    return TranscribeResponse(
+        text=result.text,
+        provider=result.provider,
+        model=result.model,
+        language=result.language,
+        duration_seconds=result.duration_seconds,
+    )
 
 
 @app.get("/llm/status")

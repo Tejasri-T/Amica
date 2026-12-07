@@ -8,6 +8,7 @@ import { fetchMemories, initMemoryPanel } from './panels/memory';
 import { fetchSchedule, initSchedulePanel } from './panels/schedule';
 import {
   fetchLlmStatus,
+  fetchTranscriptionStatus,
   initSettingsPanel,
   renderSettingsPanel,
   runBackendHealthCheck,
@@ -60,6 +61,7 @@ export function switchTab(tab: TabId): void {
   } else if (tab === 'settings') {
     renderSettingsPanel();
     void runBackendHealthCheck();
+    void fetchTranscriptionStatus();
     void fetchLlmStatus();
   }
 }
