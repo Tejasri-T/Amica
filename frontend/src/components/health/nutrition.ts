@@ -13,9 +13,15 @@ import {
   state,
   type AllergenConflict,
   type DietPlan,
-  type DietPlanMeal,
   type MealLog,
 } from '../../state';
+import {
+  getLocalDateKey,
+  getLocalTodayDateKey,
+  getLoggedPlanMealIndices,
+  getTodayLoggedMeals,
+  groupPlanMeals,
+} from './nutritionUtils';
 
 export interface NutritionCallbacks {
   refreshDietPlan: () => void;
@@ -37,8 +43,7 @@ interface NutritionSlots {
 let slots: NutritionSlots | null = null;
 let allergenBannerMessages: string[] = [];
 let quickLogBusyKey: string | null = null;
-let quickLogDoneKey: string | null = null;
-let quickLogDoneTimer: number | null = null;
+let sessionQuickLoggedMealIds = new Map<string, string>();
 let quickLogError: string | null = null;
 
 let renamingPlanId: string | null = null;
@@ -53,11 +58,7 @@ let mealActionError: string | null = null;
 export function resetNutritionState(): void {
   slots = null;
   quickLogBusyKey = null;
-  quickLogDoneKey = null;
-  if (quickLogDoneTimer !== null) {
-    window.clearTimeout(quickLogDoneTimer);
-    quickLogDoneTimer = null;
-  }
+  sessionQuickLoggedMealIds.clear();
   quickLogError = null;
   renamingPlanId = null;
   planActionBusyId = null;
@@ -121,19 +122,8 @@ function formatTimeOnly(iso: string | null | undefined): string {
   return d.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit' });
 }
 
-function getLocalDateKey(iso: string | null | undefined): string {
-  if (!iso) return 'Unknown Date';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return 'Unknown Date';
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  return `${yyyy}-${mm}-${dd}`;
-}
-
 function formatGroupDateLabel(dateKey: string, todayKey?: string): string {
-  const now = new Date();
-  const localToday = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const localToday = getLocalTodayDateKey();
   if (dateKey === (todayKey || localToday)) {
     return `Today (${dateKey})`;
   }
@@ -345,28 +335,6 @@ function renderMacroProgressCard(slot: HTMLElement, cb: NutritionCallbacks): voi
   );
 
   slot.append(barsWrap, fiberRow);
-}
-
-function groupPlanMeals(meals: DietPlanMeal[]): Array<{ slotLabel: string; items: Array<{ meal: DietPlanMeal; index: number }> }> {
-  const order = ['breakfast', 'lunch', 'dinner', 'snack', 'snacks'];
-  const groups = new Map<string, Array<{ meal: DietPlanMeal; index: number }>>();
-
-  meals.forEach((meal, index) => {
-    const rawType = (meal.meal_type || 'snack').trim().toLowerCase();
-    const key = rawType === 'snack' ? 'snacks' : rawType;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key)!.push({ meal, index });
-  });
-
-  const sortedKeys = [
-    ...order.filter((k) => groups.has(k)),
-    ...[...groups.keys()].filter((k) => !order.includes(k)),
-  ];
-
-  return sortedKeys.map((k) => ({
-    slotLabel: k.charAt(0).toUpperCase() + k.slice(1),
-    items: groups.get(k)!,
-  }));
 }
 
 function renderDietPlanCard(slot: HTMLElement, cb: NutritionCallbacks): void {
@@ -624,6 +592,25 @@ function renderActivePlanBlock(
   slot.appendChild(planTop);
 
   const grouped = groupPlanMeals(plan.meals ?? []);
+  const todayMeals = getTodayLoggedMeals(
+    state.health.nutritionSummary.data,
+    state.health.meals.data
+  );
+  const fallbackLoggedKeys =
+    state.health.nutritionSummary.data || state.health.meals.data
+      ? undefined
+      : new Set(sessionQuickLoggedMealIds.keys());
+  const loggedIndices = getLoggedPlanMealIndices(
+    grouped,
+    plan.id,
+    todayMeals,
+    fallbackLoggedKeys
+  );
+  const isCheckingLoggedMeals =
+    state.health.nutritionSummary.loading &&
+    !state.health.nutritionSummary.data &&
+    state.health.meals.loading &&
+    !state.health.meals.data;
   const slotsWrap = el('div', { className: 'health-plan-meals' });
 
   for (const group of grouped) {
@@ -631,7 +618,7 @@ function renderActivePlanBlock(
     for (const { meal, index } of group.items) {
       const mealKey = `${plan.id}:${index}`;
       const isLogging = quickLogBusyKey === mealKey;
-      const isDone = quickLogDoneKey === mealKey;
+      const isDone = loggedIndices.has(index);
 
       const card = el('div', { className: 'health-row-card' });
       const info = el('div', { className: 'health-row-info' });
@@ -654,11 +641,19 @@ function renderActivePlanBlock(
       const logBtn = el('button', {
         className: `health-quicklog-btn${isDone ? ' is-logged' : ''}`,
         text: isLogging ? 'LOGGING...' : isDone ? 'Logged ✓' : 'Log / Ate this',
-        attrs: { type: 'button' },
+        attrs: {
+          type: 'button',
+          ...(isDone
+            ? {
+                'aria-disabled': 'true',
+                title: 'Already logged today. Delete from Meal History to re-log.',
+              }
+            : {}),
+        },
       });
-      logBtn.disabled = isLogging;
+      logBtn.disabled = isLogging || isDone || isCheckingLoggedMeals;
       logBtn.addEventListener('click', () => {
-        if (quickLogBusyKey !== null) return;
+        if (quickLogBusyKey !== null || isDone || isCheckingLoggedMeals) return;
         const idempotencyKey = `quicklog:${generateRequestId()}`;
         quickLogBusyKey = mealKey;
         quickLogError = null;
@@ -685,16 +680,18 @@ function renderActivePlanBlock(
               if (slots) renderAllergenBanner(slots.allergenSlot);
             }
 
-            quickLogDoneKey = mealKey;
-            if (quickLogDoneTimer !== null) {
-              window.clearTimeout(quickLogDoneTimer);
-            }
-            quickLogDoneTimer = window.setTimeout(() => {
-              quickLogDoneKey = null;
-              if (slots && state.health.activeSubTab === 'nutrition') {
-                renderDietPlanCard(slots.planSlot, cb);
+            if (state.health.nutritionSummary.data) {
+              const existingMeals = state.health.nutritionSummary.data.meals;
+              if (!existingMeals.some((x) => x.id === resp.meal.id)) {
+                state.health.nutritionSummary.data.meals = [...existingMeals, resp.meal];
               }
-            }, 2200);
+            }
+            if (state.health.meals.data) {
+              if (!state.health.meals.data.some((x) => x.id === resp.meal.id)) {
+                state.health.meals.data = [resp.meal, ...state.health.meals.data];
+              }
+            }
+            sessionQuickLoggedMealIds.set(mealKey, resp.meal.id);
 
             cb.refreshAfterMealMutation();
           } catch (err) {
@@ -912,9 +909,18 @@ function createMealRow(m: MealLog, slot: HTMLElement, cb: NutritionCallbacks): H
               x.id === m.id ? updated : x
             );
           }
+          if (state.health.nutritionSummary.data) {
+            state.health.nutritionSummary.data.meals =
+              state.health.nutritionSummary.data.meals.map((x) =>
+                x.id === m.id ? updated : x
+              );
+          }
           editingMealId = null;
           cb.refreshAfterMealMutation();
           renderMealHistoryCard(slot, cb);
+          if (slots && !renamingPlanId) {
+            renderDietPlanCard(slots.planSlot, cb);
+          }
         } catch (err) {
           setFormError(formErrorSlot, normalizeWellnessError(err));
           setFormBusyState(form, saveBtn, false, 'SAVE');
@@ -987,7 +993,17 @@ function createMealRow(m: MealLog, slot: HTMLElement, cb: NutritionCallbacks): H
           if (state.health.meals.data) {
             state.health.meals.data = state.health.meals.data.filter((x) => x.id !== m.id);
           }
+          if (state.health.nutritionSummary.data) {
+            state.health.nutritionSummary.data.meals =
+              state.health.nutritionSummary.data.meals.filter((x) => x.id !== m.id);
+          }
+          for (const [k, mealId] of sessionQuickLoggedMealIds.entries()) {
+            if (mealId === m.id) sessionQuickLoggedMealIds.delete(k);
+          }
           cb.refreshAfterMealMutation();
+          if (slots && !renamingPlanId) {
+            renderDietPlanCard(slots.planSlot, cb);
+          }
         } catch (err) {
           mealActionError = normalizeWellnessError(err);
         } finally {
@@ -1014,10 +1030,22 @@ export function renderNutritionSubTab(
 
   renderAllergenBanner(s.allergenSlot);
 
+  if (
+    changedSection === 'nutritionSummary' &&
+    state.health.nutritionSummary.data &&
+    !state.health.nutritionSummary.error
+  ) {
+    sessionQuickLoggedMealIds.clear();
+  }
+
   if (renderAll || changedSection === 'nutritionSummary') {
     renderMacroProgressCard(s.macroSlot, cb);
   }
-  if (renderAll || changedSection === 'dietPlan') {
+  if (
+    renderAll ||
+    changedSection === 'dietPlan' ||
+    ((changedSection === 'nutritionSummary' || changedSection === 'meals') && !renamingPlanId)
+  ) {
     renderDietPlanCard(s.planSlot, cb);
   }
   if (renderAll || changedSection === 'meals') {
