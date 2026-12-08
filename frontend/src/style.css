@@ -2462,9 +2462,10 @@ body {
   background: rgba(96, 168, 120, 0.24);
   border-color: rgba(96, 168, 120, 0.5);
   color: #a9efc0;
+  cursor: default;
 }
 
-.health-quicklog-btn:disabled {
+.health-quicklog-btn:disabled:not(.is-logged) {
   opacity: 0.55;
   cursor: wait;
 }
