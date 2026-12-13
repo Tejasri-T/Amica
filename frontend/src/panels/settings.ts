@@ -1,10 +1,19 @@
-import { clearChildren, createPanelHeader, el } from '../dom';
+import { clearChildren, createPanelHeader, el, setStaticSvg } from '../dom';
+import { ICONS, VIBE_ICON_MAP } from '../icons';
 import {
   fetchTranscriptionStatus as fetchSttStatus,
   type TranscriptionStatus,
 } from '../services/transcription';
-import { API_BASE, setVoiceAutoSend, state } from '../state';
-import { clearCurrentThreadContext, startNewConversation } from './chat';
+import {
+  API_BASE,
+  getVibeLabel,
+  isVibeId,
+  setVoiceAutoSend,
+  state,
+  type PersonalityPreset,
+  type VibeId,
+} from '../state';
+import { clearCurrentThreadContext, startNewConversation, updateChatVibePill } from './chat';
 
 let panelEl: HTMLElement | null = null;
 let onNavigateToChat: (() => void) | null = null;
@@ -461,6 +470,154 @@ function renderVoiceInputCard(): HTMLElement {
   return card;
 }
 
+function renderPersonalityCard(): HTMLElement {
+  const card = el('div', {
+    className: 'settings-card settings-personality-card',
+    id: 'settings-personality-card',
+  });
+
+  const activeVibe = state.personality.vibe;
+  const activeLabel = getVibeLabel(activeVibe);
+
+  const headerRow = el('div', { className: 'llm-card-header' });
+  const titleWrap = el('div');
+  titleWrap.append(
+    el('div', { className: 'settings-card-title', text: "Personalization · Amica's Personality" }),
+    el('div', {
+      className: 'settings-card-desc',
+      text: 'Choose how Amica communicates by default. Capabilities, safety boundaries, and memory privacy stay constant.',
+    })
+  );
+
+  const activeBadge = el('span', {
+    className: 'settings-health-badge health-online',
+    id: 'personality-active-badge',
+    text: state.personality.saving
+      ? 'SAVING...'
+      : `ACTIVE: ${activeLabel.toUpperCase()}`,
+  });
+  headerRow.append(titleWrap, activeBadge);
+  card.appendChild(headerRow);
+
+  if (state.personality.loading && state.personality.presets.length === 0) {
+    card.appendChild(
+      el('div', { className: 'settings-feedback', text: 'Loading personality presets...' })
+    );
+  } else if (state.personality.presets.length > 0) {
+    const presetGrid = el('div', {
+      className: 'personality-grid',
+      attrs: { role: 'radiogroup', 'aria-label': 'Amica personality presets' },
+    });
+
+    for (const preset of state.personality.presets) {
+      const isSelected = preset.id === activeVibe;
+      const presetBtn = el('button', {
+        className: `personality-preset-card${isSelected ? ' is-active' : ''}`,
+        id: `personality-preset-${preset.id}`,
+        attrs: {
+          type: 'button',
+          'data-action': 'select-vibe',
+          'data-vibe': preset.id,
+          role: 'radio',
+          'aria-checked': isSelected ? 'true' : 'false',
+        },
+      });
+      if (state.personality.saving) {
+        presetBtn.disabled = true;
+      }
+
+      const topRow = el('div', { className: 'personality-preset-top' });
+      const titleGroup = el('div', { className: 'personality-preset-title-group' });
+      const iconWrap = el('span', { className: 'personality-preset-icon' });
+      setStaticSvg(iconWrap, VIBE_ICON_MAP[preset.icon_key] || ICONS.vibe_warm);
+      titleGroup.append(
+        iconWrap,
+        el('span', { className: 'personality-preset-label', text: preset.label })
+      );
+      topRow.appendChild(titleGroup);
+
+      if (preset.is_default) {
+        topRow.appendChild(
+          el('span', { className: 'personality-default-badge', text: 'DEFAULT' })
+        );
+      }
+
+      const tagline = el('div', {
+        className: 'personality-preset-tagline',
+        text: preset.tagline,
+      });
+
+      presetBtn.append(topRow, tagline);
+      presetGrid.appendChild(presetBtn);
+    }
+
+    card.appendChild(presetGrid);
+
+    const activePreset =
+      state.personality.presets.find((p) => p.id === activeVibe) ??
+      state.personality.presets[0];
+    if (activePreset) {
+      const preview = el('div', {
+        className: 'personality-preview-strip',
+        id: 'personality-preview-strip',
+      });
+      const previewHeader = el('div', { className: 'personality-preview-header' });
+      previewHeader.append(
+        el('span', { className: 'personality-preview-kicker', text: 'RESPONSE PREVIEW' }),
+        el('span', {
+          className: 'personality-preview-style',
+          text: `${activePreset.label.toUpperCase()} STYLE`,
+        })
+      );
+      const scenarioLine = el('div', {
+        className: 'personality-preview-scenario',
+        text: state.personality.previewScenario
+          ? `Scenario: "${state.personality.previewScenario}"`
+          : 'Sample response:',
+      });
+      const sampleBody = el('div', {
+        className: 'personality-preview-sample',
+        text: activePreset.sample_response,
+      });
+      preview.append(previewHeader, scenarioLine, sampleBody);
+      card.appendChild(preview);
+    }
+  }
+
+  const customRow = el('div', {
+    className: 'personality-custom-row is-disabled',
+    attrs: { 'aria-disabled': 'true' },
+  });
+  const customText = el('div', { className: 'personality-custom-text' });
+  customText.append(
+    el('div', { className: 'personality-custom-title', text: 'Custom Personality' }),
+    el('div', {
+      className: 'personality-custom-desc',
+      text: 'Fine-tune verbosity, initiative, encouragement, and directness dimensions.',
+    })
+  );
+  customRow.append(
+    customText,
+    el('span', { className: 'personality-future-badge', text: 'FUTURE FEATURE' })
+  );
+  card.appendChild(customRow);
+
+  if (state.personality.error) {
+    card.appendChild(
+      el('div', {
+        className: 'settings-feedback settings-feedback-error',
+        text: state.personality.error,
+      })
+    );
+  } else if (state.personality.feedback) {
+    card.appendChild(
+      el('div', { className: 'settings-feedback', text: state.personality.feedback })
+    );
+  }
+
+  return card;
+}
+
 export function renderSettingsPanel(): void {
   if (!panelEl) return;
   const prevContent = panelEl.querySelector<HTMLElement>('.panel-content');
@@ -468,7 +625,7 @@ export function renderSettingsPanel(): void {
 
   clearChildren(panelEl);
 
-  panelEl.appendChild(createPanelHeader('System Settings', 'THREAD, HEALTH & LLM ROULETTE'));
+  panelEl.appendChild(createPanelHeader('System Settings', 'PERSONALIZATION, THREAD & LLM ROULETTE'));
   const content = el('div', { className: 'panel-content' });
 
   const grid = el('div', { className: 'settings-grid' });
@@ -567,7 +724,13 @@ export function renderSettingsPanel(): void {
     el('div', { className: 'settings-feedback', text: healthState.message })
   );
 
-  grid.append(threadCard, healthCard, renderVoiceInputCard(), renderLlmRouletteCard());
+  grid.append(
+    renderPersonalityCard(),
+    threadCard,
+    healthCard,
+    renderVoiceInputCard(),
+    renderLlmRouletteCard()
+  );
   content.appendChild(grid);
   panelEl.appendChild(content);
 
@@ -576,6 +739,89 @@ export function renderSettingsPanel(): void {
     content.scrollTop = prevScrollTop;
     void content.scrollTop;
     content.style.scrollBehavior = '';
+  }
+}
+
+export async function fetchPersonalityPreferences(): Promise<void> {
+  state.personality.loading = true;
+  state.personality.error = null;
+  renderSettingsPanel();
+  try {
+    const res = await fetch(`${API_BASE}/preferences/personality`, { cache: 'no-store' });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    const data = (await res.json()) as {
+      vibe?: string;
+      preview_scenario?: string;
+      presets?: PersonalityPreset[];
+    };
+    if (isVibeId(data.vibe)) {
+      state.personality.vibe = data.vibe;
+    }
+    if (typeof data.preview_scenario === 'string') {
+      state.personality.previewScenario = data.preview_scenario;
+    }
+    if (Array.isArray(data.presets)) {
+      state.personality.presets = data.presets;
+    }
+  } catch (err) {
+    state.personality.error =
+      err instanceof Error
+        ? `Failed to load personality presets: ${err.message}`
+        : 'Failed to load personality presets.';
+  } finally {
+    state.personality.loading = false;
+    renderSettingsPanel();
+    updateChatVibePill();
+  }
+}
+
+async function selectPersonalityPreset(vibe: VibeId): Promise<void> {
+  if (state.personality.saving) return;
+  state.personality.saving = true;
+  state.personality.error = null;
+  state.personality.feedback = null;
+  renderSettingsPanel();
+
+  try {
+    const res = await fetch(`${API_BASE}/preferences/personality`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ vibe }),
+    });
+    const payload = (await res.json().catch(() => ({}))) as {
+      detail?: string;
+      vibe?: string;
+      preview_scenario?: string;
+      presets?: PersonalityPreset[];
+    };
+    if (!res.ok) {
+      throw new Error(payload.detail || `HTTP ${res.status}`);
+    }
+    if (isVibeId(payload.vibe)) {
+      state.personality.vibe = payload.vibe;
+    } else {
+      state.personality.vibe = vibe;
+    }
+    if (typeof payload.preview_scenario === 'string') {
+      state.personality.previewScenario = payload.preview_scenario;
+    }
+    if (Array.isArray(payload.presets)) {
+      state.personality.presets = payload.presets;
+    }
+    // Preserve any active thread-level override (state.threadVibeOverride) intentionally.
+    state.briefingDirty = true;
+    state.personality.feedback = `Default personality updated to ${getVibeLabel(state.personality.vibe)}.`;
+  } catch (err) {
+    state.personality.error =
+      err instanceof Error
+        ? `Failed to update personality: ${err.message}`
+        : 'Failed to update personality.';
+  } finally {
+    state.personality.saving = false;
+    renderSettingsPanel();
+    updateChatVibePill();
   }
 }
 
@@ -738,7 +984,12 @@ export function initSettingsPanel(
     if (!btn) return;
     const action = btn.dataset.action;
 
-    if (action === 'new-conversation') {
+    if (action === 'select-vibe') {
+      const targetVibe = btn.dataset.vibe;
+      if (isVibeId(targetVibe)) {
+        void selectPersonalityPreset(targetVibe);
+      }
+    } else if (action === 'new-conversation') {
       threadFeedback = null;
       startNewConversation(() => {
         onNavigateToChat?.();

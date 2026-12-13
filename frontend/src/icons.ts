@@ -72,4 +72,43 @@ export const ICONS = {
     <rect x="20" y="34" width="16" height="10" rx="2" fill="#8fa8a6" fill-opacity="0.15" stroke="#8fa8a6" stroke-width="0.5" stroke-opacity="0.3"/>
     <rect x="44" y="48" width="16" height="10" rx="2" fill="#8fa8a6" fill-opacity="0.15" stroke="#8fa8a6" stroke-width="0.5" stroke-opacity="0.3"/>
   </svg>`,
+  vibe_warm: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" width="18" height="18">
+    <circle cx="12" cy="12" r="4"/>
+    <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+  </svg>`,
+  vibe_tactical: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" width="18" height="18">
+    <circle cx="12" cy="12" r="8"/>
+    <circle cx="12" cy="12" r="2.5"/>
+    <path d="M12 2v4M12 18v4M2 12h4M18 12h4"/>
+  </svg>`,
+  vibe_calm: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" width="18" height="18">
+    <path d="M3 10c2.5-2.5 5.5-2.5 8 0s5.5 2.5 10 0"/>
+    <path d="M3 15c2.5-2.5 5.5-2.5 8 0s5.5 2.5 10 0"/>
+    <circle cx="12" cy="6" r="1.5"/>
+  </svg>`,
+  vibe_playful: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" width="18" height="18">
+    <path d="M12 3l2.1 5.3L19.5 10l-5.4 1.7L12 17l-2.1-5.3L4.5 10l5.4-1.7L12 3z"/>
+    <path d="M19 16l.8 2 .2.2 2 .8-2 .8-.2.2-.8 2-.8-2-.2-.2-2-.8 2-.8.2-.2.8-2z"/>
+  </svg>`,
+  vibe_professional: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" width="18" height="18">
+    <rect x="3" y="7" width="18" height="13" rx="2"/>
+    <path d="M8 7V5a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
+    <path d="M3 12h18"/>
+  </svg>`,
+  vibe_analytical: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" width="18" height="18">
+    <circle cx="6" cy="6" r="2.2"/>
+    <circle cx="18" cy="6" r="2.2"/>
+    <circle cx="6" cy="18" r="2.2"/>
+    <circle cx="18" cy="18" r="2.2"/>
+    <path d="M8.2 6h7.6M6 8.2v7.6M18 8.2v7.6M8.2 18h7.6M7.6 7.6l8.8 8.8"/>
+  </svg>`,
 } as const;
+
+export const VIBE_ICON_MAP: Record<string, string> = {
+  vibe_warm: ICONS.vibe_warm,
+  vibe_tactical: ICONS.vibe_tactical,
+  vibe_calm: ICONS.vibe_calm,
+  vibe_playful: ICONS.vibe_playful,
+  vibe_professional: ICONS.vibe_professional,
+  vibe_analytical: ICONS.vibe_analytical,
+};

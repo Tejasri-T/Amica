@@ -2,12 +2,13 @@ import './style.css';
 import { clearChildren, el, setStaticSvg } from './dom';
 import { ICONS } from './icons';
 import { fetchBriefing } from './panels/briefing';
-import { fetchChatHistory, initChatPanel } from './panels/chat';
+import { fetchChatHistory, initChatPanel, updateChatVibePill } from './panels/chat';
 import { initHealthPanel, leaveHealthPanel, openHealthPanel } from './panels/health';
 import { fetchMemories, initMemoryPanel } from './panels/memory';
 import { fetchSchedule, initSchedulePanel } from './panels/schedule';
 import {
   fetchLlmStatus,
+  fetchPersonalityPreferences,
   fetchTranscriptionStatus,
   initSettingsPanel,
   renderSettingsPanel,
@@ -50,7 +51,13 @@ export function switchTab(tab: TabId): void {
     panelEl.style.display = key === tab ? 'flex' : 'none';
   }
 
-  if (tab === 'tasks') {
+  if (tab === 'chat') {
+    updateChatVibePill();
+    if (state.briefingDirty) {
+      state.briefingDirty = false;
+      void fetchBriefing(false);
+    }
+  } else if (tab === 'tasks') {
     void fetchTasks();
   } else if (tab === 'calendar') {
     void fetchSchedule();
@@ -60,6 +67,7 @@ export function switchTab(tab: TabId): void {
     void fetchMemories();
   } else if (tab === 'settings') {
     renderSettingsPanel();
+    void fetchPersonalityPreferences();
     void runBackendHealthCheck();
     void fetchTranscriptionStatus();
     void fetchLlmStatus();
@@ -196,5 +204,6 @@ window.setInterval(() => {
 
 // Boot
 mountAppShell();
+void fetchPersonalityPreferences();
 void fetchChatHistory();
 void fetchBriefing(false);

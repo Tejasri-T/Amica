@@ -30,6 +30,7 @@ from database import (
     get_meal_calculation_draft,
     get_nutrition_summary as db_get_nutrition_summary,
     get_readiness_summary as db_get_readiness_summary,
+    get_user_preferences,
     get_workout_summary as db_get_workout_summary,
     list_memories,
     modify_or_delete_wellness_entry as db_modify_or_delete_wellness_entry,
@@ -37,8 +38,10 @@ from database import (
     save_diet_plan as db_save_diet_plan,
     update_user_condition,
     upsert_health_profile,
+    upsert_user_preferences,
 )
 from memory_tools import get_scoped_user_id, memory_tools
+from personalities import VibeId, normalize_vibe
 from task_tools import task_tools
 from wellness_lookup import (
     calculate_meal_nutrition_data,
@@ -1289,7 +1292,7 @@ SKILL_REGISTRY: dict[str, Skill] = {
         instructions=(
             "NUTRITION, MACROS & MEAL PLANNING:\n"
             "1. Know the restrictions first: Review Level 1 `Known User Context`, and call `recall_memories` for `category=\"health\"` / `category=\"nutrition\"` or `get_readiness_summary` when you need saved allergies, dietary preferences, or active condition dietary flags.\n"
-            "2. Conversational logging & explicit-only nutrition disclosure: Provide calorie, macro (protein, carbs, fat, fiber), or nutrition details to the user ONLY when explicitly asked (e.g., \"how many calories\", \"what are the macros\", \"how much nutrition am I getting\"). When the user shares or asks to note/log what they ate (e.g., \"I had rice and curry\", \"Log 2 rotis and dal for lunch\"), still compute nutrition internally via `calculate_meal_nutrition` / `log_meal(items=...)` so accurate data is stored, then reply naturally like a warm personal assistant—weave in that you've noted it down while conversing genuinely (e.g., asking what kind of curry it was or how their meal/day is going) without reciting calorie or macro figures and without sounding like a bare database receipt (unless `allergen_warning` is triggered, in which case alert immediately).\n"
+            "2. Conversational logging & explicit-only nutrition disclosure: Provide calorie, macro (protein, carbs, fat, fiber), or nutrition details to the user ONLY when explicitly asked (e.g., \"how many calories\", \"what are the macros\", \"how much nutrition am I getting\"). When the user shares or asks to note/log what they ate (e.g., \"I had rice and curry\", \"Log 2 rotis and dal for lunch\"), still compute nutrition internally via `calculate_meal_nutrition` / `log_meal(items=...)` so accurate data is stored, then reply naturally in your active conversational style—weave in that you've noted it down while conversing genuinely (e.g., asking what kind of curry it was or how their meal/day is going) without reciting calorie or macro figures and without sounding like a bare database receipt (unless `allergen_warning` is triggered, in which case alert immediately).\n"
             "3. Lookup vs. Logging separation: When the user explicitly asks about a meal's nutrition without asking to log it (e.g., \"I'm eating 2 rotis and a bowl of dal. How much nutrition am I getting?\"), call `lookup_food_nutrition` / `calculate_meal_nutrition` ONLY—do NOT call `log_meal` yet. Clearly state assumed serving weights and prepared-dish estimate caveats (e.g., \"Assuming 2 medium rotis (80 g) and 1 katori dal tadka (150 g)—prepared-dish estimate\"), share the requested nutrition breakdown, then naturally ask if they'd like you to log it. On confirmation, call `log_meal(calculation_id=...)`.\n"
             "4. Allergy check ONLY before recommending meals/plans: Do NOT volunteer boilerplate allergy prompts or disclaimers when the user is just sharing or logging what they already ate. ONLY when you are about to recommend a specific meal or build a diet plan and no allergies/intolerances are stored, ask once naturally whether there is anything they need to avoid before giving your first specific meal recommendation. Do not repeat the question later in the same conversation.\n"
             "5. Stated now & validation: For allergies and ingredient-level intolerances (stored or stated), call `validate_meal_ingredients(meal=..., ingredients=[...], additional_restrictions=[...])` BEFORE recommending a specific meal or calling `save_diet_plan`. Break composite dishes down into every underlying ingredient (sauces, oils, dairy, nuts, garnishes). On `status=\"unsafe\"`, do NOT recommend that dish or save the plan—pivot to safe alternatives and validate them too. When `log_meal` returns an `allergen_warning`, alert the user immediately.\n"
@@ -1315,7 +1318,7 @@ SKILL_REGISTRY: dict[str, Skill] = {
             "1. Location confidence: Check `location_confidence` in Level 1 context before calling `get_weather` or `get_air_quality`. If `location_confidence` is `timezone_fallback` or `unknown` and no city was stated, ask the user for their city rather than guessing from timezone.\n"
             "2. Missing weight: If no body weight is recorded when estimating workout calories, call `estimate_workout_calories` and either ask for weight or present the clearly labeled illustrative range—never silently assume 70 kg.\n"
             "3. Condition-aware safety: Retrieve active `fitness_flags` via `get_readiness_summary` / `manage_health_conditions(action='list')` when tailoring workouts. Adapt intensity and impact accordingly without treating general rules as clinical clearance. On red-flag physical symptoms (chest pain, dizziness, fainting, sharp joint pain, severe shortness of breath), stop workout planning immediately and advise consulting a doctor.\n"
-            "4. Conversational & clean logging: Log workouts via `log_workout` and body/step metrics via `log_health_metric` only on explicit user intent or confirmation (supporting `logged_at` backdating). Never double-log sleep or hydration into `log_health_metric`. Respond warmly like a supportive personal assistant—engage naturally with what the user did or how they feel rather than replying with a robotic logging receipt."
+            "4. Conversational & clean logging: Log workouts via `log_workout` and body/step metrics via `log_health_metric` only on explicit user intent or confirmation (supporting `logged_at` backdating). Never double-log sleep or hydration into `log_health_metric`. Respond naturally in your active conversational style—engage with what the user did or how they feel rather than replying with a robotic logging receipt."
         ),
         tools=[
             get_weather,
@@ -1334,7 +1337,7 @@ SKILL_REGISTRY: dict[str, Skill] = {
         description="Sleep, hydration, recovery check-ins, educational health condition lookups, profile targets, and entry edits/undo.",
         instructions=(
             "PHYSICAL WELLBEING, RECOVERY & CONDITION REFERENCE:\n"
-            "1. Sleep, hydration & recovery: Use `log_sleep` (with `wake_date` attribution for overnight sleep), `log_hydration` (normalizing `L`/`fl oz`/`cups` to `ml`), `log_wellbeing_checkin`, and `get_readiness_summary` for holistic physical readiness. Converse empathetically around how the user is feeling instead of outputting dry confirmation lines.\n"
+            "1. Sleep, hydration & recovery: Use `log_sleep` (with `wake_date` attribution for overnight sleep), `log_hydration` (normalizing `L`/`fl oz`/`cups` to `ml`), `log_wellbeing_checkin`, and `get_readiness_summary` for holistic physical readiness. Respond attentively and naturally around how the user is feeling (and with steady empathy if they express low mood or distress) instead of outputting dry confirmation lines.\n"
             "2. Educational-only condition guidance: Always call `lookup_health_condition` first when a user asks about or mentions a physical condition. If `needs_clarification=True` (e.g., ambiguous slang like 'sugar' or 'bp'), ask the clarifying question instead of guessing. Cite the MedlinePlus source URL when available, keep guidance strictly educational, and never diagnose, prescribe, or override a clinician.\n"
             "3. Explicit confirmation before saving conditions/profile: Only call `manage_health_conditions` (add/update/resolve/delete) or `update_health_profile` on explicit user request or confirmation. Support editing/undoing logged meals, workouts, or metrics cleanly via `modify_or_delete_wellness_entry`."
         ),
@@ -1553,11 +1556,168 @@ def set_execution_plan(
     )
 
 
+@tool
+def set_conversation_vibe(
+    vibe: Optional[str],
+    tool_call_id: Annotated[str, InjectedToolCallId],
+) -> Command:
+    """Temporarily changes Amica's personality for the current conversation only. Never modifies the user's persistent default preference in Settings.
+
+    Pass a valid preset ID ('warm', 'tactical', 'calm', 'playful', 'professional', 'analytical') to override the vibe for this thread only, or pass None / 'default' / 'reset' to clear the override and resume the saved Settings default.
+
+    Args:
+        vibe: Target preset ID for this chat only, or None / 'default' / 'reset' to revert to Settings default.
+    """
+    if vibe is None or str(vibe).strip().lower() in ("", "default", "reset", "none"):
+        return Command(
+            update={
+                "vibe_override": None,
+                "pending_vibe_change": None,
+                "messages": [
+                    ToolMessage(
+                        content="✓ Conversation vibe override cleared; resuming your saved Settings default.",
+                        tool_call_id=tool_call_id,
+                        name="set_conversation_vibe",
+                    )
+                ],
+            }
+        )
+
+    try:
+        target_vibe = normalize_vibe(vibe)
+    except ValueError as exc:
+        return Command(
+            update={
+                "messages": [
+                    ToolMessage(
+                        content=f"✗ {exc}",
+                        tool_call_id=tool_call_id,
+                        name="set_conversation_vibe",
+                    )
+                ]
+            }
+        )
+
+    return Command(
+        update={
+            "vibe_override": target_vibe,
+            "pending_vibe_change": None,
+            "messages": [
+                ToolMessage(
+                    content=(
+                        f"✓ Conversation vibe temporarily set to '{target_vibe}' for this chat only "
+                        "(Settings default unchanged)."
+                    ),
+                    tool_call_id=tool_call_id,
+                    name="set_conversation_vibe",
+                )
+            ],
+        }
+    )
+
+
+@tool
+def update_default_vibe(
+    vibe: VibeId,
+    state: Annotated[dict, InjectedState],
+    tool_call_id: Annotated[str, InjectedToolCallId],
+) -> Command:
+    """Stages or completes a permanent change to the user's saved default personality preference. Never modifies persistent preferences without a server-validated user confirmation from the follow-up turn.
+
+    Args:
+        vibe: Target preset ID ('warm', 'tactical', 'calm', 'playful', 'professional', 'analytical').
+    """
+    try:
+        target_vibe = normalize_vibe(vibe)
+    except ValueError as exc:
+        return Command(
+            update={
+                "messages": [
+                    ToolMessage(
+                        content=json.dumps({"status": "error", "message": str(exc)}),
+                        tool_call_id=tool_call_id,
+                        name="update_default_vibe",
+                    )
+                ]
+            }
+        )
+
+    state_dict = state or {}
+    user_id = str(state_dict.get("user_id") or "").strip() or get_scoped_user_id() or "default_user"
+    pending = state_dict.get("pending_vibe_change")
+    current_turn_id = int(state_dict.get("user_turn_id") or 0)
+
+    is_server_confirmed = (
+        isinstance(pending, dict)
+        and pending.get("status") == "confirmed"
+        and pending.get("proposed_vibe") == target_vibe
+        and pending.get("confirmed_turn_id") == current_turn_id
+        and current_turn_id > 0
+    )
+
+    if is_server_confirmed:
+        updated = upsert_user_preferences(user_id, vibe=target_vibe)
+        return Command(
+            update={
+                "vibe_override": None,
+                "pending_vibe_change": None,
+                "messages": [
+                    ToolMessage(
+                        content=json.dumps(
+                            {
+                                "status": "updated",
+                                "vibe": updated["vibe"],
+                                "message": (
+                                    f"Saved default personality updated to '{updated['vibe']}' "
+                                    "and active in this conversation."
+                                ),
+                            }
+                        ),
+                        tool_call_id=tool_call_id,
+                        name="update_default_vibe",
+                    )
+                ],
+            }
+        )
+
+    current_vibe = get_user_preferences(user_id)["vibe"]
+    staged_pending = {
+        "proposed_vibe": target_vibe,
+        "proposed_turn_id": current_turn_id,
+        "status": "awaiting_confirmation",
+        "confirmed_turn_id": None,
+    }
+    return Command(
+        update={
+            "pending_vibe_change": staged_pending,
+            "messages": [
+                ToolMessage(
+                    content=json.dumps(
+                        {
+                            "status": "confirmation_required",
+                            "current_vibe": current_vibe,
+                            "proposed_vibe": target_vibe,
+                            "message": (
+                                "Ask whether the user wants to change their personality permanently "
+                                "(updating Settings) or only for this conversation."
+                            ),
+                        }
+                    ),
+                    tool_call_id=tool_call_id,
+                    name="update_default_vibe",
+                )
+            ],
+        }
+    )
+
+
 CORE_TOOLS: list[BaseTool] = [
     *task_tools,
     *memory_tools,
     activate_skill,
     set_execution_plan,
+    set_conversation_vibe,
+    update_default_vibe,
 ]
 
 

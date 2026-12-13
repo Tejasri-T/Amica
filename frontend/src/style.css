@@ -3089,3 +3089,243 @@ body {
     grid-template-columns: repeat(10, minmax(0, 1fr));
   }
 }
+
+/* ---- Chat Vibe Pill ---- */
+.chat-vibe-slot {
+  display: inline-flex;
+  align-items: center;
+}
+
+.chat-vibe-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(193, 209, 207, 0.16);
+  background: rgba(116, 139, 145, 0.08);
+  color: var(--hud-slate);
+  font-family: var(--font-mono);
+  font-size: 0.65rem;
+  letter-spacing: 1.1px;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.chat-vibe-pill.is-override {
+  border-color: rgba(212, 168, 83, 0.45);
+  background: rgba(212, 168, 83, 0.14);
+  color: #f0cf85;
+  cursor: pointer;
+  transition: all var(--transition-fast);
+}
+
+.chat-vibe-pill.is-override:hover:not(:disabled) {
+  background: rgba(212, 168, 83, 0.24);
+  border-color: rgba(212, 168, 83, 0.7);
+  color: #fae2ad;
+}
+
+.chat-vibe-pill.is-override:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ---- Settings Personalization Card ---- */
+.settings-personality-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.personality-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.personality-preset-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(193, 209, 207, 0.14);
+  background: rgba(23, 31, 34, 0.65);
+  color: var(--hud-slate);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--transition-fast), background var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.personality-preset-card:hover:not(:disabled) {
+  border-color: rgba(193, 209, 207, 0.34);
+  background: rgba(116, 139, 145, 0.12);
+}
+
+.personality-preset-card.is-active {
+  border-color: rgba(143, 168, 166, 0.72);
+  background: linear-gradient(135deg, rgba(143, 168, 166, 0.18) 0%, rgba(116, 139, 145, 0.08) 100%);
+  box-shadow: 0 0 0 1px rgba(143, 168, 166, 0.24), 0 0 18px rgba(143, 168, 166, 0.12);
+}
+
+.personality-preset-card:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.personality-preset-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.personality-preset-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.personality-preset-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--hud-accent);
+}
+
+.personality-preset-card.is-active .personality-preset-icon {
+  color: var(--hud-ice);
+}
+
+.personality-preset-label {
+  font-family: var(--font-display);
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 1.5px;
+  text-transform: uppercase;
+  color: var(--hud-ice);
+}
+
+.personality-default-badge {
+  font-family: var(--font-mono);
+  font-size: 0.58rem;
+  letter-spacing: 0.8px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  border: 1px solid rgba(193, 209, 207, 0.24);
+  background: rgba(193, 209, 207, 0.08);
+  color: var(--hud-slate);
+}
+
+.personality-preset-tagline {
+  font-family: var(--font-body);
+  font-size: 0.82rem;
+  line-height: 1.4;
+  color: var(--hud-slate);
+}
+
+.personality-preview-strip {
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(193, 209, 207, 0.12);
+  background: rgba(16, 22, 24, 0.72);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.personality-preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.personality-preview-kicker {
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  letter-spacing: 1.4px;
+  color: var(--hud-steel);
+}
+
+.personality-preview-style {
+  font-family: var(--font-mono);
+  font-size: 0.64rem;
+  letter-spacing: 1.1px;
+  color: var(--hud-accent);
+}
+
+.personality-preview-scenario {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  color: var(--hud-slate);
+}
+
+.personality-preview-sample {
+  font-family: var(--font-body);
+  font-size: 0.86rem;
+  line-height: 1.5;
+  color: var(--hud-ice);
+  white-space: pre-line;
+}
+
+.personality-custom-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed rgba(193, 209, 207, 0.16);
+  background: rgba(23, 31, 34, 0.4);
+}
+
+.personality-custom-row.is-disabled {
+  opacity: 0.58;
+  cursor: not-allowed;
+}
+
+.personality-custom-title {
+  font-family: var(--font-display);
+  font-size: 0.68rem;
+  letter-spacing: 1.4px;
+  text-transform: uppercase;
+  color: var(--hud-ice);
+}
+
+.personality-custom-desc {
+  font-family: var(--font-body);
+  font-size: 0.8rem;
+  color: var(--hud-slate);
+  margin-top: 2px;
+}
+
+.personality-future-badge {
+  font-family: var(--font-mono);
+  font-size: 0.6rem;
+  letter-spacing: 1px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  border: 1px solid rgba(193, 209, 207, 0.22);
+  color: var(--hud-steel);
+  white-space: nowrap;
+}
+
+.settings-feedback-error {
+  color: #e8a0a0;
+}
+
+@media (max-width: 900px) {
+  .personality-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 600px) {
+  .personality-grid {
+    grid-template-columns: 1fr;
+  }
+}

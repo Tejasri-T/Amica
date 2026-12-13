@@ -12,7 +12,10 @@ import {
   THREAD_STORAGE_KEY,
   generateRequestId,
   generateThreadId,
+  getEffectiveVibe,
   getTimeString,
+  getVibeLabel,
+  isVibeId,
   state,
   writeStorage,
   type ChatMessage,
@@ -32,6 +35,8 @@ let voiceBarSlot: HTMLElement | null = null;
 let voiceErrorSlot: HTMLElement | null = null;
 let newChatBtnEl: HTMLButtonElement | null = null;
 let refreshBriefingBtnEl: HTMLButtonElement | null = null;
+let vibePillSlot: HTMLElement | null = null;
+let vibeUpdating = false;
 let activeAbortController: AbortController | null = null;
 let voiceRecorder: AudioRecorderController | null = null;
 let pagehideBound = false;
@@ -117,9 +122,83 @@ function renderVoiceErrorBanner(): void {
   voiceErrorSlot.style.display = 'block';
 }
 
+export function updateChatVibePill(): void {
+  if (!vibePillSlot) return;
+  clearChildren(vibePillSlot);
+
+  const override = state.threadVibeOverride;
+  if (override !== null) {
+    const label = getVibeLabel(override).toUpperCase();
+    const btn = el('button', {
+      className: 'chat-vibe-pill is-override',
+      id: 'chat-vibe-pill',
+      text: `OVERRIDE: ${label} ×`,
+      title: 'Temporary personality override for this chat — click to reset to Settings default',
+      attrs: { type: 'button', 'data-action': 'reset-thread-vibe' },
+    });
+    btn.disabled = state.isStreaming || state.historyLoading || vibeUpdating;
+    vibePillSlot.appendChild(btn);
+    return;
+  }
+
+  const effective = getEffectiveVibe();
+  const label = getVibeLabel(effective).toUpperCase();
+  vibePillSlot.appendChild(
+    el('span', {
+      className: 'chat-vibe-pill',
+      id: 'chat-vibe-pill',
+      text: `VIBE: ${label}`,
+      title: 'Active personality preset',
+    })
+  );
+}
+
+function syncVibeMetadata(savedVibe?: unknown, vibeOverride?: unknown): void {
+  if (isVibeId(savedVibe)) {
+    state.personality.vibe = savedVibe;
+  }
+  if (vibeOverride === null) {
+    state.threadVibeOverride = null;
+  } else if (isVibeId(vibeOverride)) {
+    state.threadVibeOverride = vibeOverride;
+  }
+  updateChatVibePill();
+}
+
+async function resetThreadVibeOverride(): Promise<void> {
+  if (state.isStreaming || state.historyLoading || vibeUpdating) return;
+  vibeUpdating = true;
+  updateChatVibePill();
+  try {
+    const res = await fetch(
+      `${API_BASE}/chat/history/${encodeURIComponent(state.threadId)}/vibe`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vibe: null }),
+      }
+    );
+    if (!res.ok) {
+      throw new Error(`Server error: ${res.status}`);
+    }
+    const data = (await res.json()) as {
+      saved_vibe?: unknown;
+      vibe_override?: unknown;
+    };
+    syncVibeMetadata(data.saved_vibe, data.vibe_override ?? null);
+  } catch (err) {
+    console.warn('Failed to reset thread vibe override:', err);
+  } finally {
+    vibeUpdating = false;
+    updateChatVibePill();
+  }
+}
+
 function updateHeaderControls(): void {
   const voiceBusy = isVoiceBusy();
   const vs = state.voiceState;
+
+  updateChatVibePill();
 
   if (msgCountEl) {
     msgCountEl.textContent = `${state.messages.length} MESSAGES`;
@@ -373,10 +452,14 @@ async function* streamMessage(
           token?: string;
           done?: boolean;
           error?: string;
+          saved_vibe?: unknown;
+          vibe_override?: unknown;
+          effective_vibe?: unknown;
         };
         if (data.token) {
           yield data.token;
         } else if (data.done) {
+          syncVibeMetadata(data.saved_vibe, data.vibe_override);
           return;
         } else if (data.error) {
           throw new Error(data.error);
@@ -592,7 +675,12 @@ export async function fetchChatHistory(): Promise<void> {
   try {
     const res = await fetch(`${API_BASE}/chat/history/${encodeURIComponent(state.threadId)}`);
     if (!res.ok) throw new Error(`Server error: ${res.status}`);
-    const data = (await res.json()) as { messages?: Array<{ role?: string; content?: string }> };
+    const data = (await res.json()) as {
+      messages?: Array<{ role?: string; content?: string }>;
+      saved_vibe?: unknown;
+      vibe_override?: unknown;
+    };
+    syncVibeMetadata(data.saved_vibe, data.vibe_override ?? null);
     const raw = Array.isArray(data.messages) ? data.messages : [];
     state.messages = raw
       .filter(
@@ -623,6 +711,7 @@ export function startNewConversation(onSwitchToChat?: () => void): void {
   state.messages = [];
   state.streamError = null;
   state.historyLoading = false;
+  state.threadVibeOverride = null;
   renderChatMessages();
   onSwitchToChat?.();
   chatInputEl?.focus();
@@ -639,6 +728,7 @@ export async function clearCurrentThreadContext(): Promise<boolean> {
   state.messages = [];
   state.streamError = null;
   state.historyLoading = false;
+  state.threadVibeOverride = null;
   renderChatMessages();
   return true;
 }
@@ -658,6 +748,7 @@ export function initChatPanel(container: HTMLElement): void {
   const title = el('span', { className: 'chat-header-title', text: 'Communication Channel' });
   const actions = el('div', { className: 'chat-header-actions' });
 
+  vibePillSlot = el('span', { className: 'chat-vibe-slot', id: 'chat-vibe-slot' });
   msgCountEl = el('span', { className: 'chat-header-meta', id: 'msg-count', text: '0 MESSAGES' });
 
   refreshBriefingBtnEl = el('button', {
@@ -680,7 +771,7 @@ export function initChatPanel(container: HTMLElement): void {
   setStaticSvg(plusIcon, ICONS.plus);
   newChatBtnEl.append(plusIcon, el('span', { text: 'NEW CHAT' }));
 
-  actions.append(msgCountEl, refreshBriefingBtnEl, newChatBtnEl);
+  actions.append(vibePillSlot, msgCountEl, refreshBriefingBtnEl, newChatBtnEl);
   header.append(title, actions);
 
   // Proactive briefing slot
@@ -835,6 +926,8 @@ export function initChatPanel(container: HTMLElement): void {
     } else if (action === 'dismiss-stream-error') {
       state.streamError = null;
       renderStreamErrorBanner();
+    } else if (action === 'reset-thread-vibe') {
+      void resetThreadVibeOverride();
     }
   });
 
