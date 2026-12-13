@@ -24,12 +24,12 @@ import {
   runBackendHealthCheck,
 } from './panels/settings';
 import { fetchTasks, initTasksPanel } from './panels/tasks';
-import { getDateString, getTimeString, state, type TabId } from './state';
+import { getDateString, getTimeString, isAppTab, parseTabHash, state, type AppTab } from './state';
 
-const panelContainers: Partial<Record<TabId, HTMLElement>> = {};
-const navItems: Partial<Record<TabId, HTMLElement>> = {};
+const panelContainers: Partial<Record<AppTab, HTMLElement>> = {};
+const navItems: Partial<Record<AppTab, HTMLElement>> = {};
 
-function createSidebarItem(tab: TabId, iconSvg: string, label: string, id: string): HTMLElement {
+function createSidebarItem(tab: AppTab, iconSvg: string, label: string, id: string): HTMLElement {
   const item = el('div', {
     className: `sidebar-item${state.activeTab === tab ? ' active' : ''}`,
     id,
@@ -43,12 +43,51 @@ function createSidebarItem(tab: TabId, iconSvg: string, label: string, id: strin
 }
 
 let shellListenersBound = false;
+let keydownHandler: ((event: KeyboardEvent) => void) | null = null;
+let mobileMediaQuery: MediaQueryList | null = null;
+let mobileMediaHandler: ((event: MediaQueryListEvent) => void) | null = null;
+let hashChangeHandler: (() => void) | null = null;
 
-export function switchTab(tab: TabId): void {
-  const prevTab = state.activeTab;
-  state.activeTab = tab;
+export function teardownShellListeners(): void {
+  if (keydownHandler) {
+    document.removeEventListener('keydown', keydownHandler);
+    keydownHandler = null;
+  }
+  if (mobileMediaQuery && mobileMediaHandler) {
+    mobileMediaQuery.removeEventListener('change', mobileMediaHandler);
+    mobileMediaQuery = null;
+    mobileMediaHandler = null;
+  }
+  if (hashChangeHandler) {
+    window.removeEventListener('hashchange', hashChangeHandler);
+    hashChangeHandler = null;
+  }
+  shellListenersBound = false;
+}
+
+export function switchTab(
+  tab: AppTab,
+  options?: { syncHash?: boolean; force?: boolean },
+): void {
+  const syncHash = options?.syncHash ?? true;
+  const force = options?.force ?? false;
+
   if (isSidebarOpen()) {
     setSidebarOpen(false);
+  }
+
+  if (!force && state.activeTab === tab) {
+    if (syncHash && parseTabHash(window.location.hash) !== tab) {
+      window.location.hash = tab;
+    }
+    return;
+  }
+
+  const prevTab = state.activeTab;
+  state.activeTab = tab;
+
+  if (syncHash && parseTabHash(window.location.hash) !== tab) {
+    window.location.hash = tab;
   }
 
   if (prevTab === 'health' && tab !== 'health') {
@@ -151,18 +190,33 @@ function mountAppShell(): void {
 
   if (!shellListenersBound) {
     shellListenersBound = true;
-    document.addEventListener('keydown', (event: KeyboardEvent) => {
+    keydownHandler = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && isSidebarOpen()) {
         setSidebarOpen(false);
         focusActiveSidebarToggle();
       }
-    });
-    const mq = window.matchMedia('(max-width: 768px)');
-    mq.addEventListener('change', (e) => {
+    };
+    document.addEventListener('keydown', keydownHandler);
+
+    mobileMediaQuery = window.matchMedia('(max-width: 768px)');
+    mobileMediaHandler = (e: MediaQueryListEvent) => {
       if (!e.matches && isSidebarOpen()) {
         setSidebarOpen(false);
       }
-    });
+    };
+    mobileMediaQuery.addEventListener('change', mobileMediaHandler);
+
+    hashChangeHandler = () => {
+      const parsed = parseTabHash(window.location.hash);
+      const nextTab: AppTab = parsed ?? 'chat';
+      if (parsed === null || window.location.hash !== `#${nextTab}`) {
+        window.history.replaceState(window.history.state, '', `#${nextTab}`);
+      }
+      if (nextTab !== state.activeTab) {
+        switchTab(nextTab, { syncHash: false });
+      }
+    };
+    window.addEventListener('hashchange', hashChangeHandler);
   }
 
   const drawerBar = el('div', { className: 'sidebar-drawer-bar' });
@@ -192,15 +246,8 @@ function mountAppShell(): void {
   // Delegated sidebar navigation listener (bound ONCE)
   sidebar.addEventListener('click', (event) => {
     const item = (event.target as HTMLElement | null)?.closest<HTMLElement>('.sidebar-item');
-    const panel = item?.dataset.panel as TabId | undefined;
-    if (
-      panel === 'chat' ||
-      panel === 'tasks' ||
-      panel === 'calendar' ||
-      panel === 'health' ||
-      panel === 'memory' ||
-      panel === 'settings'
-    ) {
+    const panel = item?.dataset.panel;
+    if (panel && isAppTab(panel)) {
       switchTab(panel);
     }
   });
@@ -208,8 +255,8 @@ function mountAppShell(): void {
   sidebar.addEventListener('keydown', (event: KeyboardEvent) => {
     if (event.key !== 'Enter' && event.key !== ' ') return;
     const item = (event.target as HTMLElement | null)?.closest<HTMLElement>('.sidebar-item');
-    const panel = item?.dataset.panel as TabId | undefined;
-    if (panel) {
+    const panel = item?.dataset.panel;
+    if (panel && isAppTab(panel)) {
       event.preventDefault();
       switchTab(panel);
     }
@@ -249,7 +296,13 @@ function mountAppShell(): void {
   );
   app.append(header, main);
 
-  switchTab('chat');
+  switchTab(state.activeTab, { syncHash: false, force: true });
+  if (
+    parseTabHash(window.location.hash) !== state.activeTab ||
+    window.location.hash !== `#${state.activeTab}`
+  ) {
+    window.history.replaceState(window.history.state, '', `#${state.activeTab}`);
+  }
 }
 
 // Clock

@@ -4,6 +4,7 @@ export const DISMISSED_BRIEFING_KEY = 'amica_dismissed_briefing';
 export const WEIGHT_UNIT_STORAGE_KEY = 'amica_weight_unit';
 export const DISTANCE_UNIT_STORAGE_KEY = 'amica_distance_unit';
 export const VOICE_AUTO_SEND_STORAGE_KEY = 'amica_voice_auto_send';
+export const HEALTH_SUBTAB_STORAGE_KEY = 'amica_health_subtab';
 
 export const MEMORY_CATEGORIES = [
   'preference',
@@ -16,8 +17,12 @@ export const MEMORY_CATEGORIES = [
   'fact',
 ] as const;
 
-export type TabId = 'chat' | 'tasks' | 'calendar' | 'health' | 'memory' | 'settings';
-export type HealthSubTab = 'dashboard' | 'nutrition' | 'workouts';
+export const VALID_TABS = ['chat', 'tasks', 'calendar', 'health', 'memory', 'settings'] as const;
+export type AppTab = (typeof VALID_TABS)[number];
+export type TabId = AppTab;
+
+export const VALID_HEALTH_SUBTABS = ['dashboard', 'nutrition', 'workouts'] as const;
+export type HealthSubTab = (typeof VALID_HEALTH_SUBTABS)[number];
 export type WeightUnit = 'kg' | 'lbs';
 export type DistanceUnit = 'km' | 'mi';
 export type VibeId =
@@ -470,10 +475,32 @@ export function generateRequestId(): string {
 function readStorage(key: string): string | null {
   try {
     const val = localStorage.getItem(key);
-    return val && val.trim() ? val.trim() : null;
+    return typeof val === 'string' && val.trim() ? val.trim() : null;
   } catch {
     return null;
   }
+}
+
+export function isAppTab(value: string): value is AppTab {
+  return (VALID_TABS as readonly string[]).includes(value);
+}
+
+export function parseTabHash(rawHash: string): AppTab | null {
+  const normalized = rawHash.trim().replace(/^#/, '').trim().toLowerCase();
+  return isAppTab(normalized) ? normalized : null;
+}
+
+export function readTabFromHash(): AppTab {
+  if (typeof window === 'undefined') return 'chat';
+  return parseTabHash(window.location.hash) ?? 'chat';
+}
+
+export function readHealthSubTab(): HealthSubTab {
+  const stored = readStorage(HEALTH_SUBTAB_STORAGE_KEY);
+  if (stored && (VALID_HEALTH_SUBTABS as readonly string[]).includes(stored)) {
+    return stored as HealthSubTab;
+  }
+  return 'dashboard';
 }
 
 export function writeStorage(key: string, value: string): void {
@@ -545,7 +572,7 @@ export function milesToKm(mi: number): number {
 }
 
 export const state: AppState = {
-  activeTab: 'chat',
+  activeTab: readTabFromHash(),
   threadId: getOrCreateThreadId(),
   messages: [],
   isStreaming: false,
@@ -584,7 +611,7 @@ export const state: AppState = {
   threadVibeOverride: null,
   briefingDirty: false,
   health: {
-    activeSubTab: 'dashboard',
+    activeSubTab: readHealthSubTab(),
     metricTrendType: 'weight',
     metricTrendDays: 30,
     metricHistoryDays: 30,
