@@ -1,6 +1,68 @@
+import { ICONS } from './icons';
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ALLOWED_PRIORITIES = new Set(['high', 'medium', 'low']);
 const ALLOWED_STATUSES = new Set(['pending', 'in_progress', 'completed']);
+
+let sidebarOpen = false;
+let registeredSidebar: HTMLElement | null = null;
+let registeredBackdrop: HTMLElement | null = null;
+
+/** Register the sidebar and backdrop elements controlled by sidebar toggle buttons. */
+export function registerSidebarShell(sidebar: HTMLElement, backdrop: HTMLElement): void {
+  registeredSidebar = sidebar;
+  registeredBackdrop = backdrop;
+  setSidebarOpen(false);
+}
+
+export function isSidebarOpen(): boolean {
+  return sidebarOpen;
+}
+
+/** Open or close the responsive navigation sidebar and sync all toggle buttons. */
+export function setSidebarOpen(open: boolean): void {
+  sidebarOpen = open;
+  registeredSidebar?.classList.toggle('is-open', open);
+  registeredBackdrop?.classList.toggle('is-open', open);
+  document.querySelectorAll<HTMLButtonElement>('.sidebar-toggle-btn').forEach((btn) => {
+    btn.classList.toggle('is-open', open);
+    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    btn.setAttribute('aria-label', open ? 'Close navigation sidebar' : 'Open navigation sidebar');
+    btn.title = open ? 'Close sidebar' : 'Open sidebar';
+    setStaticSvg(btn, open ? ICONS.sidebarClose : ICONS.sidebarOpen);
+  });
+}
+
+/** Focus the currently visible sidebar toggle button (e.g. after pressing Escape). */
+export function focusActiveSidebarToggle(): void {
+  const buttons = document.querySelectorAll<HTMLButtonElement>('.sidebar-toggle-btn');
+  for (const btn of buttons) {
+    if (!btn.closest('.hud-sidebar') && btn.offsetParent !== null) {
+      btn.focus();
+      return;
+    }
+  }
+}
+
+/** Create a HUD-themed sidebar toggle button synchronized with sidebar open state. */
+export function createSidebarToggleButton(options?: { id?: string }): HTMLButtonElement {
+  const btn = el('button', {
+    className: `sidebar-toggle-btn${sidebarOpen ? ' is-open' : ''}`,
+    id: options?.id,
+    title: sidebarOpen ? 'Close sidebar' : 'Open sidebar',
+    attrs: {
+      type: 'button',
+      'aria-label': sidebarOpen ? 'Close navigation sidebar' : 'Open navigation sidebar',
+      'aria-expanded': sidebarOpen ? 'true' : 'false',
+      'aria-controls': 'hud-sidebar',
+    },
+  });
+  setStaticSvg(btn, sidebarOpen ? ICONS.sidebarClose : ICONS.sidebarOpen);
+  btn.addEventListener('click', () => {
+    setSidebarOpen(!sidebarOpen);
+  });
+  return btn;
+}
 
 /** Create an HTML element with optional className and textContent. */
 export function el<K extends keyof HTMLElementTagNameMap>(
@@ -154,12 +216,14 @@ export function createEmptyView(svgMarkup: string, title: string, lines: string[
   return wrap;
 }
 
-/** Build a panel header element with title and metadata badge. */
+/** Build a panel header element with sidebar toggle, title, and metadata badge. */
 export function createPanelHeader(title: string, meta: string): HTMLElement {
   const header = el('div', { className: 'panel-header' });
-  header.append(
-    el('span', { className: 'panel-header-title', text: title }),
-    el('span', { className: 'panel-header-meta', text: meta })
+  const left = el('div', { className: 'panel-header-left' });
+  left.append(
+    createSidebarToggleButton(),
+    el('span', { className: 'panel-header-title', text: title })
   );
+  header.append(left, el('span', { className: 'panel-header-meta', text: meta }));
   return header;
 }

@@ -1,4 +1,4 @@
-import { clearChildren, el, setStaticSvg } from '../dom';
+import { clearChildren, createSidebarToggleButton, el, setStaticSvg } from '../dom';
 import { ICONS } from '../icons';
 import { attachStreamingCursor, renderMarkdownInto } from '../markdown';
 import {
@@ -745,7 +745,10 @@ export function initChatPanel(container: HTMLElement): void {
 
   // Header
   const header = el('div', { className: 'chat-header' });
+  const headerLeft = el('div', { className: 'chat-header-left' });
+  const sidebarToggleBtn = createSidebarToggleButton({ id: 'sidebar-toggle-btn' });
   const title = el('span', { className: 'chat-header-title', text: 'Communication Channel' });
+  headerLeft.append(sidebarToggleBtn, title);
   const actions = el('div', { className: 'chat-header-actions' });
 
   vibePillSlot = el('span', { className: 'chat-vibe-slot', id: 'chat-vibe-slot' });
@@ -772,7 +775,7 @@ export function initChatPanel(container: HTMLElement): void {
   newChatBtnEl.append(plusIcon, el('span', { text: 'NEW CHAT' }));
 
   actions.append(vibePillSlot, msgCountEl, refreshBriefingBtnEl, newChatBtnEl);
-  header.append(title, actions);
+  header.append(headerLeft, actions);
 
   // Proactive briefing slot
   briefingSlot = el('div', { className: 'briefing-slot', id: 'briefing-slot' });
