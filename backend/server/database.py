@@ -10,6 +10,7 @@ import calendar
 import enum
 import hashlib
 import json
+import logging
 import os
 import re
 import uuid
@@ -19,6 +20,7 @@ from typing import Any, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from dotenv import load_dotenv
+from personalities import get_personality_preset, normalize_vibe
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
@@ -315,6 +317,35 @@ class UserHealthProfile(Base):
             "water_target_ml": self.water_target_ml,
             "sleep_target_hrs": self.sleep_target_hrs,
             "weekly_workout_days": self.weekly_workout_days,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+
+class UserPreference(Base):
+    """One-per-user personalization preferences (active personality vibe and future extensions)."""
+
+    __tablename__ = "user_preferences"
+
+    id = Column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id = Column(
+        String(120),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    vibe = Column(String(40), nullable=False, default="warm")
+    extensions_json = Column(Text, nullable=False, default="{}")
+    created_at = Column(DateTime, default=utcnow)
+    updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
+
+    def to_dict(self) -> dict[str, Any]:
+        safe_vibe = get_personality_preset(self.vibe or "").id
+        return {
+            "id": str(self.id),
+            "user_id": self.user_id,
+            "vibe": safe_vibe,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
@@ -3973,3 +4004,71 @@ def get_readiness_summary(
         },
         "conditions": constraints,
     }
+
+
+# ---------------------------------------------------------------------------
+# User Personalization Preferences CRUD
+# ---------------------------------------------------------------------------
+_db_logger = logging.getLogger("amica.database")
+
+
+def get_user_preferences(user_id: str = "default_user") -> dict[str, Any]:
+    """Return user preferences without mutating the database on read."""
+    scoped_user_id = _scope_user_id(user_id)
+    with get_db_session() as session:
+        row = (
+            session.query(UserPreference)
+            .filter(UserPreference.user_id == scoped_user_id)
+            .first()
+        )
+        if row is None:
+            return {
+                "user_id": scoped_user_id,
+                "vibe": "warm",
+                "updated_at": None,
+            }
+        return row.to_dict()
+
+
+def upsert_user_preferences(
+    user_id: str = "default_user",
+    *,
+    vibe: Optional[str] = None,
+) -> dict[str, Any]:
+    """Validate and transactionally create or update UserPreference for `user_id`."""
+    scoped_user_id = _scope_user_id(user_id)
+    validated_vibe = normalize_vibe(vibe if vibe is not None else "warm")
+
+    last_exc: Optional[Exception] = None
+    for attempt in range(3):
+        try:
+            with get_db_session() as session:
+                _ensure_user_exists(session, scoped_user_id)
+                row = (
+                    session.query(UserPreference)
+                    .filter(UserPreference.user_id == scoped_user_id)
+                    .first()
+                )
+                if row is None:
+                    row = UserPreference(
+                        user_id=scoped_user_id,
+                        vibe=validated_vibe,
+                        extensions_json="{}",
+                    )
+                    session.add(row)
+                else:
+                    row.vibe = validated_vibe
+                    row.updated_at = utcnow()
+                session.flush()
+                return row.to_dict()
+        except IntegrityError as exc:
+            last_exc = exc
+            _db_logger.debug(
+                "Retrying upsert_user_preferences after IntegrityError (user_id=%s, attempt=%d)",
+                scoped_user_id,
+                attempt + 1,
+            )
+            continue
+
+    assert last_exc is not None
+    raise last_exc

@@ -20,6 +20,42 @@ export type TabId = 'chat' | 'tasks' | 'calendar' | 'health' | 'memory' | 'setti
 export type HealthSubTab = 'dashboard' | 'nutrition' | 'workouts';
 export type WeightUnit = 'kg' | 'lbs';
 export type DistanceUnit = 'km' | 'mi';
+export type VibeId =
+  | 'warm'
+  | 'tactical'
+  | 'calm'
+  | 'playful'
+  | 'professional'
+  | 'analytical';
+
+export const ALLOWED_VIBES: readonly VibeId[] = [
+  'warm',
+  'tactical',
+  'calm',
+  'playful',
+  'professional',
+  'analytical',
+];
+
+export interface PersonalityPreset {
+  id: VibeId;
+  label: string;
+  tagline: string;
+  description: string;
+  sample_response: string;
+  icon_key: string;
+  is_default: boolean;
+}
+
+export interface PersonalityState {
+  vibe: VibeId;
+  previewScenario: string;
+  presets: PersonalityPreset[];
+  loading: boolean;
+  saving: boolean;
+  error: string | null;
+  feedback: string | null;
+}
 export type VoiceRecordingState =
   | 'IDLE'
   | 'REQUESTING_PERMISSION'
@@ -410,6 +446,9 @@ export interface AppState {
   voiceState: VoiceRecordingState;
   voiceError: string | null;
   voiceElapsedSeconds: number;
+  personality: PersonalityState;
+  threadVibeOverride: VibeId | null;
+  briefingDirty: boolean;
   health: HealthState;
 }
 
@@ -533,6 +572,17 @@ export const state: AppState = {
   voiceState: 'IDLE',
   voiceError: null,
   voiceElapsedSeconds: 0,
+  personality: {
+    vibe: 'warm',
+    previewScenario: '',
+    presets: [],
+    loading: false,
+    saving: false,
+    error: null,
+    feedback: null,
+  },
+  threadVibeOverride: null,
+  briefingDirty: false,
   health: {
     activeSubTab: 'dashboard',
     metricTrendType: 'weight',
@@ -554,6 +604,20 @@ export const state: AppState = {
     workoutSummary: createResourceState<WorkoutSummary>(),
   },
 };
+
+export function isVibeId(value: unknown): value is VibeId {
+  return typeof value === 'string' && (ALLOWED_VIBES as readonly string[]).includes(value);
+}
+
+export function getEffectiveVibe(): VibeId {
+  return state.threadVibeOverride ?? state.personality.vibe;
+}
+
+export function getVibeLabel(vibe: VibeId): string {
+  const matched = state.personality.presets.find((p) => p.id === vibe);
+  if (matched) return matched.label;
+  return vibe.charAt(0).toUpperCase() + vibe.slice(1);
+}
 
 export function getTimeString(): string {
   return new Date().toLocaleTimeString('en-US', {

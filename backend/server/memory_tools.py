@@ -48,7 +48,7 @@ def get_scoped_user_id() -> str:
 def save_memory(category: str, key: str, content: str) -> str:
     """Save or update a durable, first-person fact or preference about the user.
 
-    Save only facts the user explicitly stated about themselves that will stay true over time. Reuse an existing `key` to update a fact instead of creating a duplicate. Never save third-party facts or tentative/hypothetical plans.
+    Save only facts the user explicitly stated about themselves that will stay true over time. Reuse an existing `key` to update a fact instead of creating a duplicate. Never save third-party facts or tentative/hypothetical plans. Do not save Amica personality/vibe/mode selections or temporary conversational tone requests (e.g., tactical, calm, playful); those are managed via vibe preference tools and Settings.
 
     Food allergies and intolerances, medical conditions, diagnoses, medications, and dietary restrictions with a medical reason belong in `category='health'` and require explicit user confirmation first, unless the user directly told you to remember them. Do not save sensitive personal attributes (religion, political views, sexual orientation, ethnicity, immigration status, finances, criminal history) unless the user directly asked you to remember them.
 
@@ -162,6 +162,7 @@ ALLOWED CATEGORIES (background extraction):
 - `fact`: Stable, non-sensitive personal facts (e.g., job role, spoken languages).
 
 NEVER EXTRACT (omit completely, no placeholder):
+- Amica personality/vibe/mode selections and temporary conversational tone requests: Do NOT extract preferences about Amica's personality preset or conversational tone (e.g., "I like tactical responses", "be playful", "switch to calm", "use analytical mode", "talk casually for this chat"). Orthogonal formatting, domain, or locale preferences (e.g., metric units, INR, bulleted study notes, concise email drafts) may still be extracted under `preference`.
 - Health information: medical conditions, diagnoses, medications, symptoms, food allergies, food intolerances (e.g., lactose intolerance), and any dietary restriction given a medical reason (e.g., "gluten-free because of celiac disease"). These are saved only through the `save_memory` tool after explicit user confirmation.
 - Sensitive personal attributes: religion, political views or affiliations, sexual orientation, gender identity, ethnicity or race, immigration status, income or finances, criminal history, or similar.
 - Unclear dietary avoidances: if a food avoidance gives no reason and the wording suggests inability or a reaction rather than taste or ethics ("can't eat", "I react to", "makes me sick"), omit it. Clear lifestyle, ethical, or taste statements ("I'm vegetarian", "I don't like spicy food", "I prefer oat milk") belong in `nutrition`.
@@ -188,6 +189,8 @@ EXAMPLES:
   -> Extract nothing (medical reason makes this health information).
 - User: "I'm active in a local political party, and I wake up at 5:30 every day."
   -> Extract ONLY: (routine, `routine_wake_time`, "Wakes up at 05:30"). Omit the political affiliation.
+- User: "I like tactical responses—be more direct, and always show measurements in metric units."
+  -> Extract ONLY: (preference, `pref_units_metric`, "Prefers metric units"). Omit the tactical/direct Amica vibe request.
 - EXISTING MEMORIES: `diet_milk_preference: Prefers oat milk`
   User: "Actually I switched from oat milk to almond milk."
   -> Update: (nutrition, `diet_milk_preference`, "Prefers almond milk")
