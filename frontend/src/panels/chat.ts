@@ -35,6 +35,7 @@ let voiceBarSlot: HTMLElement | null = null;
 let voiceErrorSlot: HTMLElement | null = null;
 let newChatBtnEl: HTMLButtonElement | null = null;
 let refreshBriefingBtnEl: HTMLButtonElement | null = null;
+let refreshBriefingLabelEl: HTMLSpanElement | null = null;
 let vibePillSlot: HTMLElement | null = null;
 let vibeUpdating = false;
 let activeAbortController: AbortController | null = null;
@@ -276,6 +277,11 @@ function updateHeaderControls(): void {
   }
   if (refreshBriefingBtnEl) {
     refreshBriefingBtnEl.style.display = isBriefingVisible() ? 'none' : 'inline-flex';
+    refreshBriefingBtnEl.disabled = state.briefingLoading;
+    refreshBriefingBtnEl.classList.toggle('is-loading', state.briefingLoading);
+    if (refreshBriefingLabelEl) {
+      refreshBriefingLabelEl.textContent = state.briefingLoading ? 'CHECKING...' : 'BRIEFING';
+    }
   }
   renderVoiceBar();
   renderVoiceErrorBanner();
@@ -852,9 +858,10 @@ export function initChatPanel(container: HTMLElement): void {
     title: 'Check or refresh proactive briefing',
     attrs: { type: 'button', 'data-action': 'refresh-briefing' },
   });
-  const refreshIcon = el('span');
+  const refreshIcon = el('span', { className: 'briefing-btn-icon' });
   setStaticSvg(refreshIcon, ICONS.refresh);
-  refreshBriefingBtnEl.append(refreshIcon, el('span', { text: 'BRIEFING' }));
+  refreshBriefingLabelEl = el('span', { text: 'BRIEFING' });
+  refreshBriefingBtnEl.append(refreshIcon, refreshBriefingLabelEl);
 
   newChatBtnEl = el('button', {
     className: 'new-chat-btn',

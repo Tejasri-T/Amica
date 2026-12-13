@@ -11,6 +11,27 @@ import {
 let slotContainer: HTMLElement | null = null;
 let onPromptSelect: ((prompt: string) => void) | null = null;
 let onVisibilityChange: (() => void) | null = null;
+let clearNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+
+const CLEAR_NOTICE_AUTO_HIDE_MS = 6000;
+
+function cancelClearNoticeTimer(): void {
+  if (clearNoticeTimer !== null) {
+    clearTimeout(clearNoticeTimer);
+    clearNoticeTimer = null;
+  }
+}
+
+function scheduleClearNoticeDismiss(): void {
+  cancelClearNoticeTimer();
+  clearNoticeTimer = setTimeout(() => {
+    clearNoticeTimer = null;
+    if (state.briefingEmptyNotice) {
+      state.briefingEmptyNotice = false;
+      renderBriefingCard();
+    }
+  }, CLEAR_NOTICE_AUTO_HIDE_MS);
+}
 
 function clearDismissedStorage(): void {
   state.dismissedBriefingFingerprint = null;
@@ -49,15 +70,24 @@ export function renderBriefingCard(): void {
   if (state.briefingError) {
     const errCard = el('div', { className: 'briefing-card briefing-card-error' });
     const row = el('div', { className: 'briefing-header' });
-    row.append(
-      el('span', { className: 'briefing-badge', text: 'PROACTIVE BRIEFING' }),
+    const actions = el('div', { className: 'briefing-actions' });
+    actions.append(
       el('button', {
         className: 'briefing-btn',
         text: 'RETRY',
         attrs: { type: 'button', 'data-action': 'refresh-briefing' },
+      }),
+      el('button', {
+        className: 'briefing-btn briefing-dismiss-btn',
+        text: 'DISMISS',
+        attrs: { type: 'button', 'data-action': 'dismiss-briefing-error' },
       })
     );
-    errCard.append(row, el('div', { className: 'briefing-summary', text: state.briefingError }));
+    row.append(
+      el('span', { className: 'briefing-badge', text: 'PROACTIVE BRIEFING' }),
+      actions
+    );
+    errCard.append(row, el('div', { className: 'briefing-summary briefing-summary-clear', text: state.briefingError }));
     slotContainer.appendChild(errCard);
     slotContainer.style.display = 'block';
     onVisibilityChange?.();
@@ -65,6 +95,33 @@ export function renderBriefingCard(): void {
   }
 
   if (!isBriefingVisible() || !state.briefing) {
+    if (state.briefingEmptyNotice && !state.briefingLoading) {
+      const clearCard = el('div', { className: 'briefing-card briefing-card-clear', id: 'briefing-clear-card' });
+      const row = el('div', { className: 'briefing-header' });
+      const titleGroup = el('div', { className: 'briefing-title-group' });
+      titleGroup.append(
+        el('span', { className: 'briefing-dot briefing-dot-clear' }),
+        el('span', { className: 'briefing-badge', text: 'PROACTIVE BRIEFING' })
+      );
+      const dismissBtn = el('button', {
+        className: 'briefing-btn briefing-dismiss-btn',
+        text: 'DISMISS',
+        attrs: { type: 'button', 'data-action': 'dismiss-briefing-clear' },
+      });
+      row.append(titleGroup, dismissBtn);
+      clearCard.append(
+        row,
+        el('div', {
+          className: 'briefing-summary briefing-summary-clear',
+          text: 'All clear — no overdue tasks, upcoming deadlines, overlaps, or overloaded days right now.',
+        })
+      );
+      slotContainer.appendChild(clearCard);
+      slotContainer.style.display = 'block';
+      onVisibilityChange?.();
+      return;
+    }
+
     slotContainer.style.display = 'none';
     onVisibilityChange?.();
     return;
@@ -169,6 +226,10 @@ export function renderBriefingCard(): void {
 }
 
 export async function fetchBriefing(explicitRefresh = false): Promise<void> {
+  if (state.briefingLoading) return;
+  cancelClearNoticeTimer();
+  state.briefingEmptyNotice = false;
+
   if (explicitRefresh) {
     clearDismissedStorage();
   }
@@ -192,6 +253,10 @@ export async function fetchBriefing(explicitRefresh = false): Promise<void> {
         summary: null,
         suggestions: [],
       };
+      if (explicitRefresh) {
+        state.briefingEmptyNotice = true;
+        scheduleClearNoticeDismiss();
+      }
     }
   } catch (err) {
     console.warn('Failed to fetch proactive briefing:', err);
@@ -223,6 +288,13 @@ export function initBriefingSlot(
       if (fp) {
         persistDismissedFingerprint(fp);
       }
+      renderBriefingCard();
+    } else if (action === 'dismiss-briefing-clear') {
+      cancelClearNoticeTimer();
+      state.briefingEmptyNotice = false;
+      renderBriefingCard();
+    } else if (action === 'dismiss-briefing-error') {
+      state.briefingError = null;
       renderBriefingCard();
     } else if (action === 'refresh-briefing') {
       void fetchBriefing(true);

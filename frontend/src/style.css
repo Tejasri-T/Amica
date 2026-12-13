@@ -1640,6 +1640,19 @@ body {
   cursor: not-allowed;
 }
 
+@keyframes hud-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.briefing-header-btn.is-loading .briefing-btn-icon svg {
+  animation: hud-spin 0.9s linear infinite;
+}
+
 /* ---- Personal Memory Panel ---- */
 .memory-error-banner {
   margin-bottom: 16px;
@@ -1846,6 +1859,21 @@ body {
 .briefing-card-error {
   border-color: var(--hud-danger);
   background: rgba(181, 101, 101, 0.12);
+}
+
+.briefing-card-clear {
+  border-color: rgba(137, 157, 139, 0.34);
+  background: rgba(137, 157, 139, 0.1);
+}
+
+.briefing-dot-clear {
+  background: var(--hud-olive);
+  box-shadow: 0 0 8px var(--hud-olive);
+}
+
+.briefing-summary-clear {
+  margin-bottom: 0;
+  color: var(--hud-slate);
 }
 
 .briefing-header {
