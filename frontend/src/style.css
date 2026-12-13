@@ -2117,6 +2117,29 @@ body {
   outline: none;
 }
 
+.settings-card-load-mode {
+  border-color: rgba(137, 157, 139, 0.34);
+}
+
+.settings-load-thread-input {
+  color: var(--hud-ice);
+  transition: border-color var(--transition-fast);
+}
+
+.settings-load-thread-input::placeholder {
+  color: var(--hud-slate);
+  opacity: 0.65;
+}
+
+.settings-load-thread-input:focus {
+  border-color: rgba(137, 157, 139, 0.55);
+}
+
+.settings-load-thread-input:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .settings-actions {
   display: flex;
   flex-wrap: wrap;

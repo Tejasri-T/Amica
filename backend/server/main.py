@@ -139,10 +139,17 @@ def _get_thread_lock(thread_id: str) -> asyncio.Lock:
     return lock
 
 
-async def _assert_thread_ownership(thread_id: str, user_id: str) -> None:
+_UNSET_OWNER = object()
+
+
+async def _assert_thread_ownership(
+    thread_id: str,
+    user_id: str,
+    owner: Any = _UNSET_OWNER,
+) -> None:
     """Reject access when an existing checkpointed thread belongs to another user."""
-    owner = await agent.get_thread_owner(thread_id)
-    if owner is not None and owner != user_id:
+    resolved_owner = await agent.get_thread_owner(thread_id) if owner is _UNSET_OWNER else owner
+    if resolved_owner is not None and resolved_owner != user_id:
         raise HTTPException(
             status_code=403,
             detail="Not authorized to access this conversation thread",
@@ -1342,18 +1349,28 @@ async def chat_stream(
 @app.get("/chat/history/{thread_id}")
 async def get_chat_history(
     thread_id: str,
+    must_exist: bool = Query(default=False),
     user_id: str = Depends(get_current_user_id),
 ):
     """Return ordered user/assistant conversation history and resolved vibe state for a thread."""
     if not thread_id.strip():
         raise HTTPException(status_code=400, detail="Invalid thread ID")
 
-    await _assert_thread_ownership(thread_id, user_id)
-
     try:
-        history = await get_thread_history(thread_id)
-        vibe_state = await agent.get_thread_vibe_state(thread_id, user_id=user_id)
-        return {"thread_id": thread_id, "messages": history, **vibe_state}
+        snapshot = await agent.get_thread_snapshot(thread_id)
+        await _assert_thread_ownership(thread_id, user_id, owner=snapshot["user_id"])
+        if must_exist and not snapshot["exists"]:
+            raise HTTPException(status_code=404, detail="Thread not available")
+        vibe_state = agent.resolve_thread_vibe_state(
+            user_id=user_id,
+            vibe_override=snapshot["vibe_override"],
+        )
+        return {
+            "thread_id": thread_id,
+            "messages": snapshot["messages"],
+            "exists": snapshot["exists"],
+            **vibe_state,
+        }
     except HTTPException:
         raise
     except Exception:
