@@ -938,21 +938,46 @@ function renderConditionsCard(slot: HTMLElement, cb: DashboardCallbacks): void {
 function renderRecentMetricsCard(slot: HTMLElement, cb: DashboardCallbacks): void {
   clearChildren(slot);
 
+  const days = state.health.metricHistoryDays;
+  const res = state.health.metrics;
   const header = el('div', { className: 'health-card-header' });
-  header.append(
-    el('div', { className: 'health-card-title', text: 'Recent Metrics (Last 30 Days)' }),
+  header.appendChild(
+    el('div', { className: 'health-card-title', text: `Recent Metrics (Last ${days} Days)` })
+  );
+
+  const controls = el('div', { className: 'health-card-controls' });
+  controls.appendChild(
     el('span', {
       className: 'health-card-subtitle',
-      text: `${state.health.metrics.data?.length ?? 0} ENTRIES`,
+      text: res.loading && res.data ? 'SYNCING...' : `${res.data?.length ?? 0} ENTRIES`,
     })
   );
+
+  const rangeGroup = el('div', { className: 'health-segmented' });
+  for (const d of [7, 30] as const) {
+    const btn = el('button', {
+      className: `health-seg-btn${days === d ? ' active' : ''}`,
+      text: `${d}d`,
+      attrs: { type: 'button', 'data-metric-history-days': String(d) },
+    });
+    btn.addEventListener('click', () => {
+      if (state.health.metricHistoryDays === d) return;
+      state.health.metricHistoryDays = d;
+      editingMetricId = null;
+      metricActionError = null;
+      cb.refreshMetrics();
+      renderRecentMetricsCard(slot, cb);
+    });
+    rangeGroup.appendChild(btn);
+  }
+  controls.appendChild(rangeGroup);
+  header.appendChild(controls);
   slot.appendChild(header);
 
   if (metricActionError) {
     slot.appendChild(createInlineErrorBanner(metricActionError));
   }
 
-  const res = state.health.metrics;
   if (res.loading && !res.data) {
     slot.appendChild(el('div', { className: 'health-muted-text', text: 'Loading recent metrics...' }));
     return;
@@ -973,7 +998,7 @@ function renderRecentMetricsCard(slot: HTMLElement, cb: DashboardCallbacks): voi
     slot.appendChild(
       el('div', {
         className: 'health-muted-text',
-        text: 'No health metrics logged in the last 30 days. Tell Amica in Chat to log weight, water, sleep, or steps.',
+        text: `No health metrics logged in the last ${days} days. Tell Amica in Chat to log weight, water, sleep, or steps.`,
       })
     );
     return;
