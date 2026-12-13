@@ -16,9 +16,11 @@ import {
   normalizeWellnessError,
 } from '../services/wellness';
 import {
+  HEALTH_SUBTAB_STORAGE_KEY,
   setDistanceUnit,
   setWeightUnit,
   state,
+  writeStorage,
   type HealthSubTab,
   type ResourceState,
 } from '../state';
@@ -358,6 +360,7 @@ export function switchHealthSubTab(subTab: HealthSubTab): void {
   resetNutritionState();
   resetWorkoutsEdits();
   state.health.activeSubTab = subTab;
+  writeStorage(HEALTH_SUBTAB_STORAGE_KEY, subTab);
   if (subTabContentEl) {
     clearChildren(subTabContentEl);
   }
