@@ -1,5 +1,14 @@
 import './style.css';
-import { clearChildren, el, setStaticSvg } from './dom';
+import {
+  clearChildren,
+  createSidebarToggleButton,
+  el,
+  focusActiveSidebarToggle,
+  isSidebarOpen,
+  registerSidebarShell,
+  setSidebarOpen,
+  setStaticSvg,
+} from './dom';
 import { ICONS } from './icons';
 import { fetchBriefing } from './panels/briefing';
 import { fetchChatHistory, initChatPanel, updateChatVibePill } from './panels/chat';
@@ -33,9 +42,14 @@ function createSidebarItem(tab: TabId, iconSvg: string, label: string, id: strin
   return item;
 }
 
+let shellListenersBound = false;
+
 export function switchTab(tab: TabId): void {
   const prevTab = state.activeTab;
   state.activeTab = tab;
+  if (isSidebarOpen()) {
+    setSidebarOpen(false);
+  }
 
   if (prevTab === 'health' && tab !== 'health') {
     leaveHealthPanel();
@@ -120,8 +134,43 @@ function mountAppShell(): void {
   // Main layout
   const main = el('main', { className: 'hud-main' });
 
+  // Sidebar backdrop (mobile drawer overlay)
+  const sidebarBackdrop = el('div', {
+    className: 'sidebar-backdrop',
+    id: 'sidebar-backdrop',
+    attrs: { 'aria-hidden': 'true' },
+  });
+
   // Sidebar
   const sidebar = el('aside', { className: 'hud-sidebar', id: 'hud-sidebar' });
+  registerSidebarShell(sidebar, sidebarBackdrop);
+
+  sidebarBackdrop.addEventListener('click', () => {
+    setSidebarOpen(false);
+  });
+
+  if (!shellListenersBound) {
+    shellListenersBound = true;
+    document.addEventListener('keydown', (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && isSidebarOpen()) {
+        setSidebarOpen(false);
+        focusActiveSidebarToggle();
+      }
+    });
+    const mq = window.matchMedia('(max-width: 768px)');
+    mq.addEventListener('change', (e) => {
+      if (!e.matches && isSidebarOpen()) {
+        setSidebarOpen(false);
+      }
+    });
+  }
+
+  const drawerBar = el('div', { className: 'sidebar-drawer-bar' });
+  drawerBar.append(
+    el('span', { className: 'sidebar-drawer-title', text: 'System Menu' }),
+    createSidebarToggleButton({ id: 'sidebar-drawer-close-btn' })
+  );
+
   const navSection = el('div', { className: 'sidebar-section' });
   navSection.append(
     el('div', { className: 'sidebar-label', text: 'Navigation' }),
@@ -138,7 +187,7 @@ function mountAppShell(): void {
     createSidebarItem('settings', ICONS.settings, 'Settings', 'nav-settings')
   );
 
-  sidebar.append(navSection, sysSection);
+  sidebar.append(drawerBar, navSection, sysSection);
 
   // Delegated sidebar navigation listener (bound ONCE)
   sidebar.addEventListener('click', (event) => {
@@ -188,7 +237,16 @@ function mountAppShell(): void {
   initMemoryPanel(memoryPanel);
   initSettingsPanel(settingsPanel, () => switchTab('chat'));
 
-  main.append(sidebar, chatPanel, tasksPanel, schedulePanel, healthPanel, memoryPanel, settingsPanel);
+  main.append(
+    sidebarBackdrop,
+    sidebar,
+    chatPanel,
+    tasksPanel,
+    schedulePanel,
+    healthPanel,
+    memoryPanel,
+    settingsPanel
+  );
   app.append(header, main);
 
   switchTab('chat');
