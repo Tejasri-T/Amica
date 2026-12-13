@@ -13,7 +13,13 @@ import {
   type PersonalityPreset,
   type VibeId,
 } from '../state';
-import { clearCurrentThreadContext, startNewConversation, updateChatVibePill } from './chat';
+import {
+  clearCurrentThreadContext,
+  loadThreadById,
+  onNewConversation,
+  startNewConversation,
+  updateChatVibePill,
+} from './chat';
 
 let panelEl: HTMLElement | null = null;
 let onNavigateToChat: (() => void) | null = null;
@@ -65,7 +71,18 @@ const healthState: HealthCheckState = {
 };
 
 let threadFeedback: string | null = null;
+let threadFeedbackIsError = false;
 let copyFeedback = false;
+let loadThreadMode = false;
+let loadThreadDraft = '';
+let loadThreadPending = false;
+let unbindNewConversationHook: (() => void) | null = null;
+
+const isThreadSwitchBlocked = (): boolean =>
+  loadThreadPending ||
+  state.isStreaming ||
+  state.historyLoading ||
+  state.voiceState !== 'IDLE';
 
 let llmStatus: LlmStatusSnapshot | null = null;
 let llmLoading = false;
@@ -622,6 +639,11 @@ export function renderSettingsPanel(): void {
   if (!panelEl) return;
   const prevContent = panelEl.querySelector<HTMLElement>('.panel-content');
   const prevScrollTop = prevContent ? prevContent.scrollTop : 0;
+  const activeEl = document.activeElement as HTMLInputElement | null;
+  const restoreLoadInputFocus =
+    loadThreadMode && activeEl?.id === 'settings-load-thread-input';
+  const prevSelStart = restoreLoadInputFocus ? activeEl.selectionStart : null;
+  const prevSelEnd = restoreLoadInputFocus ? activeEl.selectionEnd : null;
 
   clearChildren(panelEl);
 
@@ -631,58 +653,124 @@ export function renderSettingsPanel(): void {
   const grid = el('div', { className: 'settings-grid' });
 
   // 1 & 2: Thread Controls Card
-  const threadCard = el('div', { className: 'settings-card' });
-  threadCard.append(
-    el('div', { className: 'settings-card-title', text: 'Conversation Thread' }),
-    el('div', {
-      className: 'settings-card-desc',
-      text: 'Start a fresh conversation thread (keeps previous threads intact) or explicitly wipe the active thread context on the server.',
-    })
-  );
-
-  // Control 3: Current Thread ID (read-only + copy)
-  const idRow = el('div', { className: 'settings-thread-row' });
-  const idInput = el('input', {
-    className: 'settings-thread-input',
-    id: 'settings-thread-id',
-    attrs: {
-      type: 'text',
-      readonly: 'true',
-      'aria-label': 'Current Thread ID',
-    },
+  const threadBlocked = isThreadSwitchBlocked();
+  const threadCard = el('div', {
+    className: loadThreadMode ? 'settings-card settings-card-load-mode' : 'settings-card',
   });
-  idInput.value = state.threadId;
 
-  const copyBtn = el('button', {
-    className: 'settings-btn',
-    text: copyFeedback ? 'COPIED' : 'COPY ID',
-    attrs: { type: 'button', 'data-action': 'copy-thread-id' },
-  });
-  idRow.append(idInput, copyBtn);
-  threadCard.appendChild(idRow);
+  if (loadThreadMode) {
+    threadCard.append(
+      el('div', { className: 'settings-card-title', text: 'Load Thread by ID' }),
+      el('div', {
+        className: 'settings-card-desc',
+        text: 'Paste a previous Thread ID to restore its saved conversation history and switch into that thread.',
+      })
+    );
 
-  const actions = el('div', { className: 'settings-actions' });
-  const newConvBtn = el('button', {
-    className: 'settings-btn settings-btn-primary',
-    text: 'NEW CONVERSATION',
-    title: 'Select a new thread ID and clear the local chat view without deleting old history',
-    attrs: { type: 'button', 'data-action': 'new-conversation' },
-  });
-  if (state.isStreaming) newConvBtn.disabled = true;
+    const loadRow = el('div', { className: 'settings-thread-row' });
+    const loadInput = el('input', {
+      className: 'settings-thread-input settings-load-thread-input',
+      id: 'settings-load-thread-input',
+      attrs: {
+        type: 'text',
+        placeholder: 'Paste previous Thread ID...',
+        'aria-label': 'Thread ID to load',
+        autocomplete: 'off',
+        spellcheck: 'false',
+      },
+    });
+    loadInput.value = loadThreadDraft;
+    loadInput.disabled = loadThreadPending;
+    loadRow.appendChild(loadInput);
+    threadCard.appendChild(loadRow);
 
-  const clearCtxBtn = el('button', {
-    className: 'settings-btn settings-btn-danger',
-    text: 'CLEAR THREAD CONTEXT',
-    title: 'Delete saved conversation history for the current thread ID on the server',
-    attrs: { type: 'button', 'data-action': 'clear-thread-context' },
-  });
-  if (state.isStreaming) clearCtxBtn.disabled = true;
+    const actions = el('div', { className: 'settings-actions' });
+    const loadSubmitBtn = el('button', {
+      className: 'settings-btn settings-btn-primary',
+      text: loadThreadPending ? 'LOADING...' : 'LOAD',
+      title: 'Load the entered Thread ID and switch to Chat',
+      attrs: { type: 'button', 'data-action': 'submit-load-thread' },
+    });
+    loadSubmitBtn.disabled = threadBlocked || !loadThreadDraft.trim();
 
-  actions.append(newConvBtn, clearCtxBtn);
-  threadCard.appendChild(actions);
+    const cancelLoadBtn = el('button', {
+      className: 'settings-btn',
+      text: 'CANCEL',
+      title: 'Return to active thread controls',
+      attrs: { type: 'button', 'data-action': 'cancel-load-thread' },
+    });
+    cancelLoadBtn.disabled = loadThreadPending;
+
+    actions.append(loadSubmitBtn, cancelLoadBtn);
+    threadCard.appendChild(actions);
+  } else {
+    threadCard.append(
+      el('div', { className: 'settings-card-title', text: 'Conversation Thread' }),
+      el('div', {
+        className: 'settings-card-desc',
+        text: 'Start a fresh conversation thread (keeps previous threads intact), load an existing thread by ID, or wipe the active thread context on the server.',
+      })
+    );
+
+    // Control 3: Current Thread ID (read-only + copy)
+    const idRow = el('div', { className: 'settings-thread-row' });
+    const idInput = el('input', {
+      className: 'settings-thread-input',
+      id: 'settings-thread-id',
+      attrs: {
+        type: 'text',
+        readonly: 'true',
+        'aria-label': 'Current Thread ID',
+      },
+    });
+    idInput.value = state.threadId;
+
+    const copyBtn = el('button', {
+      className: 'settings-btn',
+      text: copyFeedback ? 'COPIED' : 'COPY ID',
+      attrs: { type: 'button', 'data-action': 'copy-thread-id' },
+    });
+    idRow.append(idInput, copyBtn);
+    threadCard.appendChild(idRow);
+
+    const actions = el('div', { className: 'settings-actions' });
+    const newConvBtn = el('button', {
+      className: 'settings-btn settings-btn-primary',
+      text: 'NEW CONVERSATION',
+      title: 'Select a new thread ID and clear the local chat view without deleting old history',
+      attrs: { type: 'button', 'data-action': 'new-conversation' },
+    });
+    newConvBtn.disabled = threadBlocked;
+
+    const loadThreadBtn = el('button', {
+      className: 'settings-btn',
+      text: 'LOAD THREAD',
+      title: 'Restore an existing conversation thread by pasting its Thread ID',
+      attrs: { type: 'button', 'data-action': 'enter-load-thread' },
+    });
+    loadThreadBtn.disabled = threadBlocked;
+
+    const clearCtxBtn = el('button', {
+      className: 'settings-btn settings-btn-danger',
+      text: 'CLEAR THREAD CONTEXT',
+      title: 'Delete saved conversation history for the current thread ID on the server',
+      attrs: { type: 'button', 'data-action': 'clear-thread-context' },
+    });
+    clearCtxBtn.disabled = threadBlocked;
+
+    actions.append(newConvBtn, loadThreadBtn, clearCtxBtn);
+    threadCard.appendChild(actions);
+  }
 
   if (threadFeedback) {
-    threadCard.appendChild(el('div', { className: 'settings-feedback', text: threadFeedback }));
+    threadCard.appendChild(
+      el('div', {
+        className: threadFeedbackIsError
+          ? 'settings-feedback settings-feedback-error'
+          : 'settings-feedback',
+        text: threadFeedback,
+      })
+    );
   }
 
   // Control 4: Backend Health Check Card
@@ -739,6 +827,16 @@ export function renderSettingsPanel(): void {
     content.scrollTop = prevScrollTop;
     void content.scrollTop;
     content.style.scrollBehavior = '';
+  }
+
+  if (restoreLoadInputFocus) {
+    const nextInput = panelEl.querySelector<HTMLInputElement>('#settings-load-thread-input');
+    if (nextInput) {
+      nextInput.focus();
+      if (prevSelStart !== null && prevSelEnd !== null) {
+        nextInput.setSelectionRange(prevSelStart, prevSelEnd);
+      }
+    }
   }
 }
 
@@ -968,6 +1066,53 @@ async function copyThreadId(): Promise<void> {
     }, 1500);
   } catch {
     threadFeedback = 'Unable to copy automatically; select the Thread ID field manually.';
+    threadFeedbackIsError = true;
+    renderSettingsPanel();
+  }
+}
+
+function resetLoadThreadUiState(): void {
+  loadThreadMode = false;
+  loadThreadDraft = '';
+  loadThreadPending = false;
+  threadFeedback = null;
+  threadFeedbackIsError = false;
+}
+
+function enterLoadThreadMode(): void {
+  if (isThreadSwitchBlocked()) return;
+  loadThreadMode = true;
+  loadThreadDraft = '';
+  threadFeedback = null;
+  threadFeedbackIsError = false;
+  renderSettingsPanel();
+  panelEl?.querySelector<HTMLInputElement>('#settings-load-thread-input')?.focus();
+}
+
+function cancelLoadThreadMode(): void {
+  if (loadThreadPending) return;
+  resetLoadThreadUiState();
+  renderSettingsPanel();
+}
+
+async function submitLoadThread(): Promise<void> {
+  if (isThreadSwitchBlocked() || !loadThreadDraft.trim()) return;
+
+  loadThreadPending = true;
+  threadFeedback = null;
+  threadFeedbackIsError = false;
+  renderSettingsPanel();
+
+  try {
+    await loadThreadById(loadThreadDraft);
+    resetLoadThreadUiState();
+    renderSettingsPanel();
+    onNavigateToChat?.();
+  } catch (err) {
+    loadThreadPending = false;
+    threadFeedback =
+      err instanceof Error && err.message ? err.message : 'Failed to load thread.';
+    threadFeedbackIsError = true;
     renderSettingsPanel();
   }
 }
@@ -978,6 +1123,14 @@ export function initSettingsPanel(
 ): void {
   panelEl = container;
   onNavigateToChat = switchToChatCallback;
+
+  unbindNewConversationHook?.();
+  unbindNewConversationHook = onNewConversation(() => {
+    resetLoadThreadUiState();
+    if (state.activeTab === 'settings') {
+      renderSettingsPanel();
+    }
+  });
 
   panelEl.addEventListener('click', (event) => {
     const btn = (event.target as HTMLElement | null)?.closest<HTMLElement>('[data-action]');
@@ -990,21 +1143,31 @@ export function initSettingsPanel(
         void selectPersonalityPreset(targetVibe);
       }
     } else if (action === 'new-conversation') {
-      threadFeedback = null;
+      if (isThreadSwitchBlocked()) return;
+      resetLoadThreadUiState();
       startNewConversation(() => {
         onNavigateToChat?.();
       });
       renderSettingsPanel();
+    } else if (action === 'enter-load-thread') {
+      enterLoadThreadMode();
+    } else if (action === 'cancel-load-thread') {
+      cancelLoadThreadMode();
+    } else if (action === 'submit-load-thread') {
+      void submitLoadThread();
     } else if (action === 'clear-thread-context') {
-      if (state.isStreaming) return;
+      if (isThreadSwitchBlocked()) return;
       void clearCurrentThreadContext()
-        .then(() => {
+        .then((cleared) => {
+          if (!cleared) return;
           threadFeedback = `Cleared server context for thread '${state.threadId}'.`;
+          threadFeedbackIsError = false;
           renderSettingsPanel();
         })
         .catch((err) => {
           threadFeedback =
             err instanceof Error ? `Failed to clear context: ${err.message}` : 'Failed to clear context.';
+          threadFeedbackIsError = true;
           renderSettingsPanel();
         });
     } else if (action === 'copy-thread-id') {
@@ -1055,6 +1218,33 @@ export function initSettingsPanel(
           undefined,
           `Removed key '${label}'.`
         );
+      }
+    }
+  });
+
+  panelEl.addEventListener('input', (event) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.id !== 'settings-load-thread-input') return;
+    const inputEl = target as HTMLInputElement;
+    loadThreadDraft = inputEl.value;
+    const loadBtn = panelEl?.querySelector<HTMLButtonElement>('[data-action="submit-load-thread"]');
+    if (loadBtn) {
+      loadBtn.disabled = isThreadSwitchBlocked() || !loadThreadDraft.trim();
+    }
+  });
+
+  panelEl.addEventListener('keydown', (event: KeyboardEvent) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.id !== 'settings-load-thread-input') return;
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      if (!isThreadSwitchBlocked() && loadThreadDraft.trim()) {
+        void submitLoadThread();
+      }
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      if (!loadThreadPending) {
+        cancelLoadThreadMode();
       }
     }
   });

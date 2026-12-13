@@ -1671,18 +1671,12 @@ async def stream_agent(
             current_user_id_var.reset(token)
 
 
-async def get_thread_history(thread_id: str) -> list[dict[str, str]]:
-    """Return ordered {role, content} chat messages from the LangGraph checkpoint."""
-    if graph is None:
-        await initialize_graph()
-    if graph is None:
-        return []
-
-    state = await graph.aget_state({"configurable": {"thread_id": thread_id}})
-    values = getattr(state, "values", None) if state is not None else None
-    raw_messages = values.get("messages", []) if isinstance(values, dict) else []
-
+def _serialize_history_messages(raw_messages: Any) -> list[dict[str, str]]:
+    """Filter and serialize LangGraph checkpoint messages into {role, content} entries."""
     history: list[dict[str, str]] = []
+    if not isinstance(raw_messages, (list, tuple)):
+        return history
+
     for msg in raw_messages:
         if isinstance(msg, ToolMessage):
             continue
@@ -1699,8 +1693,69 @@ async def get_thread_history(thread_id: str) -> list[dict[str, str]]:
                 continue
             if text:
                 history.append({"role": "assistant", "content": text})
-
     return history
+
+
+def _extract_thread_owner(values: Any) -> Optional[str]:
+    """Extract persisted thread owner user_id from checkpoint state values."""
+    if not isinstance(values, dict):
+        return None
+    owner = str(values.get("user_id") or "").strip()
+    return owner or None
+
+
+def _extract_vibe_override(values: Any) -> Optional[str]:
+    """Extract normalized thread vibe_override from checkpoint state values."""
+    if not isinstance(values, dict):
+        return None
+    raw_override = values.get("vibe_override")
+    if isinstance(raw_override, str) and raw_override.strip():
+        return get_personality_preset(raw_override).id
+    return None
+
+
+def resolve_thread_vibe_state(
+    user_id: str = "default_user",
+    vibe_override: Optional[str] = None,
+) -> dict[str, Optional[str]]:
+    """Resolve {saved_vibe, vibe_override, effective_vibe} from user prefs and override."""
+    saved_vibe = get_user_preferences(user_id)["vibe"]
+    return {
+        "saved_vibe": saved_vibe,
+        "vibe_override": vibe_override,
+        "effective_vibe": vibe_override or saved_vibe,
+    }
+
+
+async def get_thread_snapshot(thread_id: str) -> dict[str, Any]:
+    """Read a thread checkpoint once and return messages, existence, owner, and vibe_override."""
+    if graph is None:
+        await initialize_graph()
+    if graph is None:
+        return {
+            "messages": [],
+            "exists": False,
+            "user_id": None,
+            "vibe_override": None,
+        }
+
+    state = await graph.aget_state({"configurable": {"thread_id": thread_id}})
+    values = getattr(state, "values", None) if state is not None else None
+    messages = _serialize_history_messages(
+        values.get("messages", []) if isinstance(values, dict) else []
+    )
+    return {
+        "messages": messages,
+        "exists": bool(messages),
+        "user_id": _extract_thread_owner(values),
+        "vibe_override": _extract_vibe_override(values),
+    }
+
+
+async def get_thread_history(thread_id: str) -> list[dict[str, str]]:
+    """Return ordered {role, content} chat messages from the LangGraph checkpoint."""
+    snapshot = await get_thread_snapshot(thread_id)
+    return snapshot["messages"]
 
 
 async def save_partial_assistant_message(thread_id: str, partial_text: str) -> None:
@@ -1735,10 +1790,7 @@ async def get_thread_owner(thread_id: str) -> Optional[str]:
         return None
     state = await graph.aget_state({"configurable": {"thread_id": thread_id}})
     values = getattr(state, "values", None) if state is not None else None
-    if not isinstance(values, dict):
-        return None
-    owner = str(values.get("user_id") or "").strip()
-    return owner or None
+    return _extract_thread_owner(values)
 
 
 async def get_thread_vibe_state(
@@ -1746,20 +1798,12 @@ async def get_thread_vibe_state(
     user_id: str = "default_user",
 ) -> dict[str, Optional[str]]:
     """Return resolved {saved_vibe, vibe_override, effective_vibe} for a thread and user."""
-    saved_vibe = get_user_preferences(user_id)["vibe"]
     vibe_override: Optional[str] = None
     if graph is not None:
         state = await graph.aget_state({"configurable": {"thread_id": thread_id}})
         values = getattr(state, "values", None) if state is not None else None
-        if isinstance(values, dict):
-            raw_override = values.get("vibe_override")
-            if isinstance(raw_override, str) and raw_override.strip():
-                vibe_override = get_personality_preset(raw_override).id
-    return {
-        "saved_vibe": saved_vibe,
-        "vibe_override": vibe_override,
-        "effective_vibe": vibe_override or saved_vibe,
-    }
+        vibe_override = _extract_vibe_override(values)
+    return resolve_thread_vibe_state(user_id=user_id, vibe_override=vibe_override)
 
 
 async def set_thread_vibe_override(

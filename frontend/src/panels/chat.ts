@@ -40,6 +40,14 @@ let vibeUpdating = false;
 let activeAbortController: AbortController | null = null;
 let voiceRecorder: AudioRecorderController | null = null;
 let pagehideBound = false;
+const newConversationListeners = new Set<() => void>();
+
+export function onNewConversation(listener: () => void): () => void {
+  newConversationListeners.add(listener);
+  return () => {
+    newConversationListeners.delete(listener);
+  };
+}
 
 function scrollToBottom(): void {
   if (messagesContainer) {
@@ -668,6 +676,25 @@ async function retryFailedStream(): Promise<void> {
   await executeStreamAttempt(prompt, requestId, assistantMsgIndex);
 }
 
+function parseHistoryMessages(rawMessages: unknown): ChatMessage[] {
+  if (!Array.isArray(rawMessages)) return [];
+  return rawMessages
+    .filter(
+      (m): m is { role: 'user' | 'assistant'; content: string } =>
+        Boolean(m) &&
+        typeof m === 'object' &&
+        ((m as { role?: unknown }).role === 'user' ||
+          (m as { role?: unknown }).role === 'assistant') &&
+        typeof (m as { content?: unknown }).content === 'string' &&
+        (m as { content: string }).content.trim().length > 0
+    )
+    .map((m) => ({
+      role: m.role,
+      content: m.content,
+      timestamp: 'HISTORY',
+    }));
+}
+
 export async function fetchChatHistory(): Promise<void> {
   state.historyLoading = true;
   renderChatMessages();
@@ -676,24 +703,12 @@ export async function fetchChatHistory(): Promise<void> {
     const res = await fetch(`${API_BASE}/chat/history/${encodeURIComponent(state.threadId)}`);
     if (!res.ok) throw new Error(`Server error: ${res.status}`);
     const data = (await res.json()) as {
-      messages?: Array<{ role?: string; content?: string }>;
+      messages?: unknown;
       saved_vibe?: unknown;
       vibe_override?: unknown;
     };
     syncVibeMetadata(data.saved_vibe, data.vibe_override ?? null);
-    const raw = Array.isArray(data.messages) ? data.messages : [];
-    state.messages = raw
-      .filter(
-        (m): m is { role: 'user' | 'assistant'; content: string } =>
-          (m.role === 'user' || m.role === 'assistant') &&
-          typeof m.content === 'string' &&
-          m.content.trim().length > 0
-      )
-      .map((m) => ({
-        role: m.role,
-        content: m.content,
-        timestamp: 'HISTORY',
-      }));
+    state.messages = parseHistoryMessages(data.messages);
   } catch (err) {
     console.warn('Could not load chat history:', err);
     state.messages = [];
@@ -703,8 +718,82 @@ export async function fetchChatHistory(): Promise<void> {
   }
 }
 
+export async function loadThreadById(rawThreadId: string): Promise<void> {
+  if (state.isStreaming || state.historyLoading || state.voiceState !== 'IDLE') {
+    throw new Error('Finish the active response or voice recording before switching threads.');
+  }
+
+  const targetId = rawThreadId.trim();
+  if (!targetId || targetId.includes('/')) {
+    throw new Error('Invalid thread ID.');
+  }
+
+  if (targetId === state.threadId) {
+    return;
+  }
+
+  state.historyLoading = true;
+  try {
+    let res: Response;
+    try {
+      res = await fetch(
+        `${API_BASE}/chat/history/${encodeURIComponent(targetId)}?must_exist=true`
+      );
+    } catch {
+      throw new Error('Failed to load thread (server error).');
+    }
+
+    if (res.status === 404) {
+      throw new Error('Thread not available.');
+    }
+    if (res.status === 403) {
+      throw new Error('Not authorized to access this conversation thread.');
+    }
+    if (!res.ok) {
+      throw new Error('Failed to load thread (server error).');
+    }
+
+    let data: {
+      messages?: unknown;
+      saved_vibe?: unknown;
+      vibe_override?: unknown;
+      exists?: unknown;
+    };
+    try {
+      data = (await res.json()) as {
+        messages?: unknown;
+        saved_vibe?: unknown;
+        vibe_override?: unknown;
+        exists?: unknown;
+      };
+    } catch {
+      throw new Error('Failed to load thread (server error).');
+    }
+
+    if (!data || typeof data !== 'object') {
+      throw new Error('Failed to load thread (server error).');
+    }
+
+    const loadedMessages = parseHistoryMessages(data.messages);
+    if (data.exists === false || loadedMessages.length === 0) {
+      throw new Error('Thread not available.');
+    }
+
+    // Atomic commit only after response is fetched and validated
+    state.historyLoading = false;
+    state.threadId = targetId;
+    writeStorage(THREAD_STORAGE_KEY, targetId);
+    state.messages = loadedMessages;
+    state.streamError = null;
+    syncVibeMetadata(data.saved_vibe, data.vibe_override ?? null);
+    renderChatMessages();
+  } finally {
+    state.historyLoading = false;
+  }
+}
+
 export function startNewConversation(onSwitchToChat?: () => void): void {
-  if (state.isStreaming) return;
+  if (state.isStreaming || state.historyLoading) return;
   const nextThreadId = generateThreadId();
   state.threadId = nextThreadId;
   writeStorage(THREAD_STORAGE_KEY, nextThreadId);
@@ -712,13 +801,16 @@ export function startNewConversation(onSwitchToChat?: () => void): void {
   state.streamError = null;
   state.historyLoading = false;
   state.threadVibeOverride = null;
+  for (const listener of newConversationListeners) {
+    listener();
+  }
   renderChatMessages();
   onSwitchToChat?.();
   chatInputEl?.focus();
 }
 
 export async function clearCurrentThreadContext(): Promise<boolean> {
-  if (state.isStreaming) return false;
+  if (state.isStreaming || state.historyLoading) return false;
   const res = await fetch(`${API_BASE}/chat/history/${encodeURIComponent(state.threadId)}`, {
     method: 'DELETE',
   });
