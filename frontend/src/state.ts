@@ -616,7 +616,7 @@ export const state: AppState = {
     activeSubTab: readHealthSubTab(),
     metricTrendType: 'weight',
     metricTrendDays: 30,
-    metricHistoryDays: 30,
+    metricHistoryDays: 7,
     mealHistoryDays: 7,
     workoutDays: 30,
     weightUnit: readWeightUnit(),
