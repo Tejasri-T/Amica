@@ -433,6 +433,7 @@ export interface AppState {
   briefing: BriefingData | null;
   briefingLoading: boolean;
   briefingError: string | null;
+  briefingEmptyNotice: boolean;
   dismissedBriefingFingerprint: string | null;
   tasksList: TaskItem[];
   tasksLoading: boolean;
@@ -581,6 +582,7 @@ export const state: AppState = {
   briefing: null,
   briefingLoading: false,
   briefingError: null,
+  briefingEmptyNotice: false,
   dismissedBriefingFingerprint: readStorage(DISMISSED_BRIEFING_KEY),
   tasksList: [],
   tasksLoading: false,
