@@ -1,0 +1,322 @@
+Analyzed output.txt:L1-244
+Analyzed test_health_wellness.py:L745-810
+
+Here are the exact terminal outputs from running the backend test suite, frontend test suite, and frontend production build.
+
+---
+
+### 1. Backend Test Output (`backend/`)
+
+Command run: `.\myenv\Scripts\pytest.exe -v` inside `backend/` (Python 3.14.0, pytest-9.2.0).
+
+**Summary:** **159 passed, 1 failed, 20 warnings in 32.27s** (exit code `1`).
+
+> **Note on the 1 failure:** In [test_health_wellness.py](file:///d:/college_projects/major_project/Amica/backend/tests/test_health_wellness.py#L759-L784), `test_health_metric_aggregation_met_missing_weight_backdate_and_undo` logs hydration with `skills.log_hydration.invoke(...)` using the current system date (`2026-12-14`), but queries `database.get_health_metrics_summary(user_id="u_metrics", target_date="2026-12-06")` with a hardcoded date `2026-12-06`, returning `0` instead of `1980.0`.
+
+```text
+============================= test session starts =============================
+platform win32 -- Python 3.14.0, pytest-9.2.0, pluggy-1.7.0 -- D:\college_projects\major_project\Amica\backend\myenv\Scripts\python.exe
+cachedir: .pytest_cache
+rootdir: D:\college_projects\major_project\Amica\backend
+plugins: anyio-4.14.2, langsmith-0.16.7
+collecting ... collected 160 items
+
+tests/test_health_wellness.py::TestExternalServiceClient::test_host_allowlist_and_redirect_target_rejected PASSED [  0%]
+tests/test_health_wellness.py::TestExternalServiceClient::test_per_service_timeout_cache_retry_and_retry_after PASSED [  1%]
+tests/test_health_wellness.py::TestRegionTimezoneAndContextPrivacy::test_cross_user_isolation_in_services_and_rest_api PASSED [  1%]
+tests/test_health_wellness.py::TestRegionTimezoneAndContextPrivacy::test_level1_context_omits_sensitive_vitals_and_condition_names PASSED [  2%]
+tests/test_health_wellness.py::TestRegionTimezoneAndContextPrivacy::test_midnight_ist_meal_counts_toward_local_day_not_previous_utc_day PASSED [  3%]
+tests/test_health_wellness.py::TestRegionTimezoneAndContextPrivacy::test_region_resolution_confidence_never_guesses_city_from_timezone PASSED [  3%]
+tests/test_health_wellness.py::TestNutritionLookupCalculationAndGuardrails::test_allergen_log_and_warn_vs_diet_plan_block PASSED [  4%]
+tests/test_health_wellness.py::TestNutritionLookupCalculationAndGuardrails::test_calculate_meal_nutrition_and_idempotent_log_meal PASSED [  5%]
+tests/test_health_wellness.py::TestNutritionLookupCalculationAndGuardrails::test_nutrition_skill_enforces_explicit_only_disclosure_and_internal_logging PASSED [  5%]
+tests/test_health_wellness.py::TestNutritionLookupCalculationAndGuardrails::test_open_food_facts_country_global_fallback_and_macro_sanity_check PASSED [  6%]
+tests/test_health_wellness.py::TestNutritionLookupCalculationAndGuardrails::test_regional_food_lookup_zero_http_and_usda_fallback PASSED [  6%]
+tests/test_health_wellness.py::TestConditionPersonalizationMetricsAndGuardrails::test_ambiguous_slang_and_nih_medlineplus_condition_lookup PASSED [  7%]
+tests/test_health_wellness.py::TestConditionPersonalizationMetricsAndGuardrails::test_asthma_tightens_aqi_advisory_and_ckd_blocks_restrictive_plan PASSED [  8%]
+tests/test_health_wellness.py::TestConditionPersonalizationMetricsAndGuardrails::test_health_metric_aggregation_met_missing_weight_backdate_and_undo FAILED [  8%]
+tests/test_health_wellness.py::TestMultiSkillGraphMigrationAndRest::test_multi_skill_activation_binds_nutrition_and_fitness_in_same_turn PASSED [  9%]
+tests/test_health_wellness.py::TestMultiSkillGraphMigrationAndRest::test_schema_init_on_fresh_and_existing_db_and_memory_privacy PASSED [ 10%]
+tests/test_health_wellness.py::TestMultiSkillGraphMigrationAndRest::test_wellness_rest_endpoints_and_unchanged_system_health PASSED [ 10%]
+tests/test_llm_router.py::TestCompatibilitySpike::test_1_base_chat_model_pydantic_copy_and_sync_generate_guard PASSED [ 11%]
+tests/test_llm_router.py::TestCompatibilitySpike::test_2_bind_tools_forwards_tools_and_preserves_tool_calls PASSED [ 11%]
+tests/test_llm_router.py::TestCompatibilitySpike::test_3_langgraph_astream_events_v2_no_duplicate_or_dropped_chunks PASSED [ 12%]
+tests/test_llm_router.py::TestCompatibilitySpike::test_3b_langgraph_astream_events_v2_with_bind_tools_runnable_binding_no_duplicates PASSED [ 13%]
+tests/test_llm_router.py::TestCompatibilitySpike::test_4_langmem_and_with_structured_output_delegation PASSED [ 13%]
+tests/test_llm_router.py::TestConfigAndReload::test_env_multi_key_dedupe_and_model_parsing PASSED [ 14%]
+tests/test_llm_router.py::TestConfigAndReload::test_legacy_fallback_when_no_roulette_config PASSED [ 15%]
+tests/test_llm_router.py::TestConfigAndReload::test_precedence_path_over_inline_over_anchored_over_env PASSED [ 15%]
+tests/test_llm_router.py::TestConfigAndReload::test_reload_config_identity_preservation_and_invalid_abort PASSED [ 16%]
+tests/test_llm_router.py::TestConfigAndReload::test_secret_excluded_from_repr_str_and_serialization PASSED [ 16%]
+tests/test_llm_router.py::TestConfigAndReload::test_validation_rejects_invalid_config PASSED [ 17%]
+tests/test_llm_router.py::TestErrorClassification::test_error_categories PASSED [ 18%]
+tests/test_llm_router.py::TestKeyAndModelRouting::test_401_disables_key_and_evicts_client_all_disabled_skipped_by_safety_valve PASSED [ 18%]
+tests/test_llm_router.py::TestKeyAndModelRouting::test_403_permission_cools_model_not_key_and_503_triggers_model_fallback PASSED [ 19%]
+tests/test_llm_router.py::TestKeyAndModelRouting::test_429_rotates_key_without_cooling_sibling_quota_group PASSED [ 20%]
+tests/test_llm_router.py::TestKeyAndModelRouting::test_capability_filtering_tools_and_structured_output PASSED [ 20%]
+tests/test_llm_router.py::TestKeyAndModelRouting::test_fail_fast_invalid_request_and_unknown_and_total_deadline PASSED [ 21%]
+tests/test_llm_router.py::TestKeyAndModelRouting::test_missing_optional_sdk_skipped_cleanly PASSED [ 21%]
+tests/test_llm_router.py::TestKeyAndModelRouting::test_quota_exhausted_cools_entire_quota_group_and_switches_to_other_group PASSED [ 22%]
+tests/test_llm_router.py::TestKeyAndModelRouting::test_round_robin_advances_once_per_invocation_and_falls_back PASSED [ 23%]
+tests/test_llm_router.py::TestStreamingAndConcurrency::test_cancellation_propagates_with_zero_health_or_counter_mutations PASSED [ 23%]
+tests/test_llm_router.py::TestStreamingAndConcurrency::test_concurrent_astream_and_graph_events_isolated_no_duplicates PASSED [ 24%]
+tests/test_llm_router.py::TestStreamingAndConcurrency::test_concurrent_async_invocations_and_thread_safe_registry PASSED [ 25%]
+tests/test_llm_router.py::TestStreamingAndConcurrency::test_stream_cancellation_restores_context_and_preserves_health PASSED [ 25%]
+tests/test_llm_router.py::TestStreamingAndConcurrency::test_stream_exception_restores_var_child_runnable_config PASSED [ 26%]
+tests/test_llm_router.py::TestStreamingAndConcurrency::test_stream_failover_with_bind_tools_runnable_binding_no_duplicates PASSED [ 26%]
+tests/test_llm_router.py::TestStreamingAndConcurrency::test_stream_mid_chunk_timeout_enforced PASSED [ 27%]
+tests/test_llm_router.py::TestStreamingAndConcurrency::test_stream_post_output_failure_propagates_without_splicing PASSED [ 28%]
+tests/test_llm_router.py::TestStreamingAndConcurrency::test_stream_pre_output_failure_falls_back_ignoring_empty_chunks PASSED [ 28%]
+tests/test_llm_router.py::TestStreamingAndConcurrency::test_tool_call_streaming_with_bind_tools_and_langgraph_loop PASSED [ 29%]
+tests/test_llm_router.py::TestStreamingAndConcurrency::test_tracing_and_custom_callbacks_receive_canonical_events_once PASSED [ 30%]
+tests/test_llm_router.py::TestAmicaIntegrationAndSecurity::test_briefing_timeout_cancels_routed_llm_cleanly PASSED [ 30%]
+tests/test_llm_router.py::TestAmicaIntegrationAndSecurity::test_extract_text_content_cross_provider_shapes PASSED [ 31%]
+tests/test_llm_router.py::TestAmicaIntegrationAndSecurity::test_health_when_unconfigured_and_configured PASSED [ 31%]
+tests/test_llm_router.py::TestAmicaIntegrationAndSecurity::test_legacy_mode_preserves_chat_google_generative_ai PASSED [ 32%]
+tests/test_llm_router.py::TestAmicaIntegrationAndSecurity::test_llm_status_auth_and_zero_secret_leakage PASSED [ 33%]
+tests/test_llm_router.py::TestAmicaIntegrationAndSecurity::test_log_sanitization_redacts_secrets_in_amica_logs PASSED [ 33%]
+tests/test_llm_router.py::TestAmicaIntegrationAndSecurity::test_roulette_mode_returns_routed_chat_model PASSED [ 34%]
+tests/test_llm_router.py::TestPhase2RuntimeManagement::test_add_and_delete_runtime_keys_and_legacy_transition PASSED [ 35%]
+tests/test_llm_router.py::TestPhase2RuntimeManagement::test_persisted_model_order_and_strategy_survive_restart PASSED [ 35%]
+tests/test_llm_router.py::TestPhase2RuntimeManagement::test_reorder_models_reset_cooldowns_and_reload_endpoints PASSED [ 36%]
+tests/test_load_thread_by_id.py::TestLoadThreadById::test_get_chat_history_reads_checkpoint_once_per_request PASSED [ 36%]
+tests/test_load_thread_by_id.py::TestLoadThreadById::test_history_existence_and_ownership_semantics PASSED [ 37%]
+tests/test_personality.py::TestPresetConfigAndValidation::test_all_six_presets_and_preview_load_cleanly PASSED [ 38%]
+tests/test_personality.py::TestPresetConfigAndValidation::test_corrupted_preset_configs_fail_validation PASSED [ 38%]
+tests/test_personality.py::TestPresetConfigAndValidation::test_normalize_vibe_and_safe_fallback_logging PASSED [ 39%]
+tests/test_personality.py::TestUserPreferencesDB::test_get_user_preferences_returns_warm_without_mutating_db PASSED [ 40%]
+tests/test_personality.py::TestUserPreferencesDB::test_upsert_handles_concurrent_first_write_race PASSED [ 40%]
+tests/test_personality.py::TestUserPreferencesDB::test_upsert_isolates_per_user_and_invalid_stored_vibe_falls_back PASSED [ 41%]
+tests/test_personality.py::TestPromptMemoryAndToolInvariance::test_build_system_prompt_all_presets_default_and_precedence PASSED [ 41%]
+tests/test_personality.py::TestPromptMemoryAndToolInvariance::test_get_bound_tools_identical_across_vibes PASSED [ 42%]
+tests/test_personality.py::TestPromptMemoryAndToolInvariance::test_memory_extraction_and_precedence_rules PASSED [ 43%]
+tests/test_personality.py::TestCheckpointedThreadOverridesAndConfirmationGate::test_server_validated_permanent_confirmation_gate PASSED [ 43%]
+tests/test_personality.py::TestCheckpointedThreadOverridesAndConfirmationGate::test_thread_override_isolation_reset_and_settings_independence PASSED [ 44%]
+tests/test_personality.py::TestRestConcurrencyOwnershipAndBriefing::test_briefing_preserves_signal_payloads_and_separates_cache_per_vibe PASSED [ 45%]
+tests/test_personality.py::TestRestConcurrencyOwnershipAndBriefing::test_personality_preferences_rest_endpoints PASSED [ 45%]
+tests/test_personality.py::TestRestConcurrencyOwnershipAndBriefing::test_thread_ownership_and_same_thread_concurrency PASSED [ 46%]
+tests/test_phase_a.py::TestTaskToolsAndHelpers::test_add_task_returns_structured_overlap_warning_without_blocking PASSED [ 46%]
+tests/test_phase_a.py::TestTaskToolsAndHelpers::test_due_time_requires_due_date_and_update_task_rejects_completed_and_get_tasks_paginates PASSED [ 47%]
+tests/test_phase_a.py::TestTaskToolsAndHelpers::test_invalid_uuid_in_tools PASSED [ 48%]
+tests/test_phase_a.py::TestTaskToolsAndHelpers::test_update_task_overlap_warning_and_atomic_error_rollback PASSED [ 48%]
+tests/test_phase_a.py::TestAgentPromptAndGraph::test_build_system_prompt_injects_live_datetime PASSED [ 49%]
+tests/test_phase_a.py::TestAgentPromptAndGraph::test_run_agent_and_stream_agent_async_with_mock_llm PASSED [ 50%]
+tests/test_phase_a.py::TestFastAPIEndpoints::test_chat_and_chat_stream_endpoints PASSED [ 50%]
+tests/test_phase_a.py::TestFastAPIEndpoints::test_task_rest_endpoints_and_validation PASSED [ 51%]
+tests/test_phase_b.py::TestMemoryDatabaseAndSummary::test_get_memory_summary_respects_budget_and_recency PASSED [ 51%]
+tests/test_phase_b.py::TestMemoryDatabaseAndSummary::test_upsert_normalizes_key_enforces_category_and_deduplicates PASSED [ 52%]
+tests/test_phase_b.py::TestMemoryToolsAndExtraction::test_background_pipeline_skips_greetings_and_catches_errors PASSED [ 53%]
+tests/test_phase_b.py::TestMemoryToolsAndExtraction::test_deterministic_gate_skips_greetings_and_task_commands PASSED [ 53%]
+tests/test_phase_b.py::TestMemoryToolsAndExtraction::test_extract_memories_includes_prev_question_only_on_short_confirmation PASSED [ 54%]
+tests/test_phase_b.py::TestMemoryToolsAndExtraction::test_extract_memories_with_langmem_formats_input_and_unwraps_results PASSED [ 55%]
+tests/test_phase_b.py::TestMemoryToolsAndExtraction::test_foreground_tools_allow_explicit_health_and_forget_by_key_or_uuid PASSED [ 55%]
+tests/test_phase_b.py::TestMemoryToolsAndExtraction::test_validate_and_persist_filters_health_and_non_high_confidence PASSED [ 56%]
+tests/test_phase_b.py::TestAgentAndRestMemoryEndpoints::test_chat_history_preserves_order_and_filters_tool_artifacts PASSED [ 56%]
+tests/test_phase_b.py::TestAgentAndRestMemoryEndpoints::test_chat_triggers_background_memory_extraction PASSED [ 57%]
+tests/test_phase_b.py::TestAgentAndRestMemoryEndpoints::test_memory_rest_endpoints_validation_and_scoping PASSED [ 58%]
+tests/test_phase_b.py::TestAgentAndRestMemoryEndpoints::test_task_agent_node_injects_memory_summary PASSED [ 58%]
+tests/test_phase_c1.py::TestDependenciesAndCycleDetection::test_db_check_constraint_prevents_self_dependency PASSED [ 59%]
+tests/test_phase_c1.py::TestDependenciesAndCycleDetection::test_multi_parent_diamond_dag_and_dfs_cycle_rejection PASSED [ 60%]
+tests/test_phase_c1.py::TestBlockedCompletionAndForceOverride::test_blocked_completion_and_force_override PASSED [ 60%]
+tests/test_phase_c1.py::TestIdempotentAnchoredRecurrence::test_anchored_weekly_overdue_stays_on_original_weekday_and_time PASSED [ 61%]
+tests/test_phase_c1.py::TestIdempotentAnchoredRecurrence::test_complete_task_idempotent_no_duplicate_spawn PASSED [ 61%]
+tests/test_phase_c1.py::TestIdempotentAnchoredRecurrence::test_monthly_month_end_clamping_jan31_feb28_mar28 PASSED [ 62%]
+tests/test_phase_c1.py::TestOverlapWarningsAndDailySnapshot::test_get_daily_snapshot_formatting_and_tz_boundary PASSED [ 63%]
+tests/test_phase_c1.py::TestOverlapWarningsAndDailySnapshot::test_structured_overlap_warning_does_not_block_creation PASSED [ 63%]
+tests/test_phase_c1.py::TestIdempotentInitDbMigration::test_init_db_adds_missing_columns_and_task_dependencies_idempotently PASSED [ 64%]
+tests/test_phase_c2.py::TestSkillRegistryMetadata::test_registry_contains_expected_skills_and_metadata PASSED [ 65%]
+tests/test_phase_c2.py::TestSkillRegistryMetadata::test_skills_module_is_decoupled_from_agent PASSED [ 65%]
+tests/test_phase_c2.py::TestActivateSkillCommand::test_activate_skill_idempotent_and_graceful_unknown_error PASSED [ 66%]
+tests/test_phase_c2.py::TestSetExecutionPlanCommand::test_set_execution_plan_rejects_invalid_steps_gracefully PASSED [ 66%]
+tests/test_phase_c2.py::TestSetExecutionPlanCommand::test_set_execution_plan_returns_valid_command_with_stable_ids PASSED [ 67%]
+tests/test_phase_c2.py::TestSetExecutionPlanCommand::test_set_execution_plan_supports_extended_statuses_and_preserves_finished PASSED [ 68%]
+tests/test_phase_c2.py::TestValidateMealIngredients::test_flags_known_allergy_and_passes_safe_ingredients PASSED [ 68%]
+tests/test_phase_c2.py::TestValidateMealIngredients::test_synonym_and_false_positive_boundaries PASSED [ 69%]
+tests/test_phase_c2.py::TestHelpersAndWeatherFallback::test_get_skill_instructions_assembles_without_duplicates PASSED [ 70%]
+tests/test_phase_c2.py::TestHelpersAndWeatherFallback::test_get_tools_for_skills_filters_and_deduplicates PASSED [ 70%]
+tests/test_phase_c2.py::TestHelpersAndWeatherFallback::test_get_weather_fails_gracefully_offline PASSED [ 71%]
+tests/test_phase_c3.py::TestPrepareContext::test_prepare_context_zero_llm_calls_and_populates_snapshots PASSED [ 71%]
+tests/test_phase_c3.py::TestThreeTurnThreadIsolation::test_three_turn_thread_id_state_isolation_planned_to_chat_to_task PASSED [ 72%]
+tests/test_phase_c3.py::TestDynamicToolBindingAndMutationTracking::test_dynamic_tool_binding_exposes_nutrition_tool_while_keeping_core_tools PASSED [ 73%]
+tests/test_phase_c3.py::TestDynamicToolBindingAndMutationTracking::test_tool_executor_sets_mutated_state_only_on_successful_task_writes PASSED [ 73%]
+tests/test_phase_c4.py::TestPlannedPromptInjection::test_build_system_prompt_injects_plan_steps_only_in_planned_mode PASSED [ 74%]
+tests/test_phase_c4.py::TestMilestoneC4Integration::test_adaptive_replanning_revises_step_without_rerunning_completed_step PASSED [ 75%]
+tests/test_phase_c4.py::TestMilestoneC4Integration::test_direct_fast_path_skips_tool_executor PASSED [ 75%]
+tests/test_phase_c4.py::TestMilestoneC4Integration::test_mid_turn_skill_activation_planner_then_nutrition PASSED [ 76%]
+tests/test_phase_c5.py::TestVerifyPlanDeterministicChecks::test_allergen_guardrail_tool_output_and_draft_fallback_boundaries PASSED [ 76%]
+tests/test_phase_c5.py::TestVerifyPlanDeterministicChecks::test_should_continue_routing_gate PASSED [ 77%]
+tests/test_phase_c5.py::TestVerifyPlanDeterministicChecks::test_unscheduled_dependency_does_not_trigger_dependency_order_issue PASSED [ 78%]
+tests/test_phase_c5.py::TestVerifyPlanDeterministicChecks::test_verify_plan_runs_with_zero_llm_calls_and_reports_overlap_and_dependency_order PASSED [ 78%]
+tests/test_phase_c5.py::TestVerifyPlanBoundedLoopIntegration::test_dependency_order_caught_and_self_corrected_in_loop PASSED [ 79%]
+tests/test_phase_c5.py::TestVerifyPlanBoundedLoopIntegration::test_overlap_caught_and_self_corrected_in_loop PASSED [ 80%]
+tests/test_phase_c5.py::TestVerifyPlanBoundedLoopIntegration::test_requires_user_input_exits_directly_without_retrying PASSED [ 80%]
+tests/test_phase_c5.py::TestVerifyPlanBoundedLoopIntegration::test_retry_cap_terminates_after_two_retries PASSED [ 81%]
+tests/test_phase_d1.py::TestProactiveSignalsUnit::test_completed_overdue_task_excluded_and_pending_overdue_included PASSED [ 81%]
+tests/test_phase_d1.py::TestProactiveSignalsUnit::test_local_timezone_day_boundary_precision PASSED [ 82%]
+tests/test_phase_d1.py::TestProactiveSignalsUnit::test_overlapping_scheduled_tasks_and_workload_threshold PASSED [ 83%]
+tests/test_phase_d1.py::TestBriefingEndpoint::test_briefing_cache_hit_reschedule_invalidation_and_memory_hash_invalidation PASSED [ 83%]
+tests/test_phase_d1.py::TestBriefingEndpoint::test_briefing_json_fallback_when_structured_output_not_implemented PASSED [ 84%]
+tests/test_phase_d1.py::TestBriefingEndpoint::test_llm_failure_and_timeout_return_deterministic_fallback PASSED [ 85%]
+tests/test_phase_d1.py::TestBriefingEndpoint::test_quiet_path_returns_no_briefing_with_zero_llm_calls PASSED [ 85%]
+tests/test_phase_d2.py::TestChatIdempotency::test_concurrent_requests_with_same_request_id_return_409_for_second PASSED [ 86%]
+tests/test_phase_d2.py::TestChatIdempotency::test_delete_chat_history_clears_thread_context PASSED [ 86%]
+tests/test_phase_d2.py::TestChatIdempotency::test_duplicate_request_id_after_completion_returns_cached_response PASSED [ 87%]
+tests/test_phase_d2.py::TestChatIdempotency::test_duplicate_request_id_on_stream_replays_without_reexecution PASSED [ 88%]
+tests/test_phase_d2.py::TestChatIdempotency::test_failure_before_completion_releases_slot_for_retry PASSED [ 88%]
+tests/test_stop_response.py::TestStopResponsePersistence::test_chat_stream_cancellation_saves_partial_and_releases_idempotency PASSED [ 89%]
+tests/test_stop_response.py::TestStopResponsePersistence::test_save_partial_assistant_message_handles_empty_states PASSED [ 90%]
+tests/test_stop_response.py::TestStopResponsePersistence::test_save_partial_assistant_message_persists_text PASSED [ 90%]
+tests/test_transcription.py::test_config_defaults_and_strict_model_validation PASSED [ 91%]
+tests/test_transcription.py::test_credential_aggregation_dedup_and_router_sharing PASSED [ 91%]
+tests/test_transcription.py::test_credential_fingerprint_resets_401_and_429_cooldown PASSED [ 92%]
+tests/test_transcription.py::test_multipart_request_format_and_verbose_json_normalization PASSED [ 93%]
+tests/test_transcription.py::test_retry_matrix_rotates_on_401_and_429_and_caps_budget PASSED [ 93%]
+tests/test_transcription.py::test_non_retryable_upstream_errors_do_not_rotate_keys[402-body0-QUOTA_EXHAUSTED] PASSED [ 94%]
+tests/test_transcription.py::test_non_retryable_upstream_errors_do_not_rotate_keys[429-body1-QUOTA_EXHAUSTED] PASSED [ 95%]
+tests/test_transcription.py::test_non_retryable_upstream_errors_do_not_rotate_keys[400-body2-INVALID_REQUEST] PASSED [ 95%]
+tests/test_transcription.py::test_non_retryable_upstream_errors_do_not_rotate_keys[413-body3-PAYLOAD_TOO_LARGE] PASSED [ 96%]
+tests/test_transcription.py::test_non_retryable_upstream_errors_do_not_rotate_keys[502-body4-PROVIDER_UNAVAILABLE] PASSED [ 96%]
+tests/test_transcription.py::test_non_retryable_upstream_errors_do_not_rotate_keys[503-body5-PROVIDER_UNAVAILABLE] PASSED [ 97%]
+tests/test_transcription.py::test_non_retryable_upstream_errors_do_not_rotate_keys[504-body6-PROVIDER_UNAVAILABLE] PASSED [ 98%]
+tests/test_transcription.py::test_timeout_does_not_rotate_and_secrets_are_redacted PASSED [ 98%]
+tests/test_transcription.py::test_concurrent_transcribe_requests_are_thread_and_async_safe PASSED [ 99%]
+tests/test_transcription.py::test_fastapi_endpoints_and_health_unconfigured PASSED [100%]
+
+================================== FAILURES ===================================
+_ TestConditionPersonalizationMetricsAndGuardrails.test_health_metric_aggregation_met_missing_weight_backdate_and_undo _
+
+self = <test_health_wellness.TestConditionPersonalizationMetricsAndGuardrails testMethod=test_health_metric_aggregation_met_missing_weight_backdate_and_undo>
+
+    def test_health_metric_aggregation_met_missing_weight_backdate_and_undo(self) -> None:
+        token = memory_tools.current_user_id_var.set("u_metrics")
+        try:
+            # Missing weight: estimate_workout_calories must NOT silently assume 70 kg
+            est = skills.estimate_workout_calories.invoke(
+                {"activity_type": "running", "duration_minutes": 30}
+            )
+            self.assertTrue(est["needs_weight"])
+            self.assertIn("illustrative_range_kcal", est)
+    
+            # Weight (lbs -> kg) returns latest
+            skills.log_health_metric.invoke({"metric_type": "weight", "value": 154.32, "unit": "lbs"})
+            skills.log_health_metric.invoke({"metric_type": "weight", "value": 68.5, "unit": "kg"})
+    
+            # Hydration (L + cups -> ml) sums per local day
+            skills.log_hydration.invoke({"amount": 1.5, "unit": "L"})
+            skills.log_hydration.invoke({"amount": 2, "unit": "cups"})
+    
+            # Cumulative steps (4000 then 7000 -> 7000 max)
+            skills.log_health_metric.invoke(
+                {"metric_type": "steps", "value": 4000, "unit": "steps", "measurement_type": "cumulative"}
+            )
+            skills.log_health_metric.invoke(
+                {"metric_type": "steps", "value": 7000, "unit": "steps", "measurement_type": "cumulative"}
+            )
+    
+            # Sleep attributed to explicit wake_date
+            skills.log_sleep.invoke(
+                {
+                    "hours": 7.5,
+                    "sleep_quality": 8,
+                    "sleep_start": "2026-12-05T23:15:00+05:30",
+                    "sleep_end": "2026-12-06T06:45:00+05:30",
+                    "wake_date": "2026-12-06",
+                }
+            )
+    
+            summary = database.get_health_metrics_summary(user_id="u_metrics", target_date="2026-12-06")
+            self.assertEqual(summary["metrics"]["weight"]["value"], 68.5)
+>           self.assertAlmostEqual(summary["metrics"]["water_ml"]["today_value"], 1980.0, places=1)
+E           AssertionError: 0 != 1980.0 within 1 places (1980.0 difference)
+
+tests\test_health_wellness.py:784: AssertionError
+============================== warnings summary ===============================
+myenv\Lib\site-packages\anyio\pytest_plugin.py:14
+  D:\college_projects\major_project\Amica\backend\myenv\Lib\site-packages\anyio\pytest_plugin.py:14: PytestRemovedIn10Warning: _pytest.python.CallSpec2 has been renamed to CallSpec.
+  The CallSpec2 alias will be removed in pytest 10.
+  Update imports to use CallSpec instead.
+  See https://docs.pytest.org/en/stable/deprecations.html#callspec2-renamed
+    from _pytest.python import CallSpec2
+
+myenv\Lib\site-packages\langsmith\_internal\_beta_decorator.py:92: 17 warnings
+  D:\college_projects\major_project\Amica\backend\myenv\Lib\site-packages\langsmith\_internal\_beta_decorator.py:92: DeprecationWarning: 'asyncio.iscoroutinefunction' is deprecated and slated for removal in Python 3.16; use inspect.iscoroutinefunction() instead
+    if asyncio.iscoroutinefunction(func):
+
+myenv\Lib\site-packages\google\genai\types.py:42
+  D:\college_projects\major_project\Amica\backend\myenv\Lib\site-packages\google\genai\types.py:42: DeprecationWarning: '_UnionGenericAlias' is deprecated and slated for removal in Python 3.17
+    VersionedUnionType = Union[builtin_types.UnionType, _UnionGenericAlias]
+
+myenv\Lib\site-packages\trustcall\_base.py:46
+  D:\college_projects\major_project\Amica\backend\myenv\Lib\site-packages\trustcall\_base.py:46: LangGraphDeprecatedSinceV10: Importing Send from langgraph.constants is deprecated. Please use 'from langgraph.types import Send' instead. Deprecated in LangGraph V1.0 to be removed in V2.0.
+    from langgraph.constants import Send
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ===========================
+FAILED tests/test_health_wellness.py::TestConditionPersonalizationMetricsAndGuardrails::test_health_metric_aggregation_met_missing_weight_backdate_and_undo
+================= 1 failed, 159 passed, 20 warnings in 32.27s =================
+```
+
+---
+
+### 2. Frontend Test Output (`frontend/`)
+
+Command run: `npm test` inside `frontend/` (configured in [package.json](file:///d:/college_projects/major_project/Amica/frontend/package.json#L10)).
+
+**Summary:** **17 passed, 0 failed, 0 skipped** in **372.59 ms** (exit code `0`).
+
+```text
+> frontend@0.0.0 test
+> node --test src/state.test.ts src/services/transcription.test.ts src/components/health/nutritionUtils.test.ts
+
+✔ marks planned meal as logged today from nutrition summary across reloads (2.9701ms)
+✔ matches snack/snacks variants and whitespace/casing differences (0.5506ms)
+✔ falls back to meals history filtered to local today and ignores prior days (3.0809ms)
+✔ consumes duplicate planned meals 1-to-1 and unmarks after deletion (0.5803ms)
+✔ uses fallbackLoggedKeys only when provided (0.5809ms)
+✔ helper utilities format time, select MIME type, and preserve draft text (2.4188ms)
+✔ localStorage persistence updates voiceAutoSend state (0.6877ms)
+✔ getVoiceSupportStatus enforces secure context and browser APIs (0.9685ms)
+✔ permission denied moves to ERROR and dismissError/start recovers to IDLE (3.8534ms)
+✔ pending-permission cancellation stops and discards stream when getUserMedia resolves late (2.1493ms)
+✔ stop waits for MediaRecorder stop event before building Blob and uploading (53.4556ms)
+✔ cancel during RECORDING discards chunks without uploading and cancel during TRANSCRIBING aborts fetch (13.7549ms)
+✔ dispose cleans up stream tracks and interval timers (0.5665ms)
+✔ isAppTab accepts all valid tabs and rejects invalid values (2.0526ms)
+✔ parseTabHash normalizes valid hashes and returns null for empty or invalid hashes (0.4597ms)
+✔ readTabFromHash guards missing window and reads window.location.hash safely (0.4325ms)
+✔ readHealthSubTab restores valid stored sub-tabs and falls back to dashboard (0.6317ms)
+ℹ tests 17
+ℹ suites 0
+ℹ pass 17
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 372.5943
+```
+
+---
+
+### 3. Frontend Build Output (`frontend/`)
+
+Command run: `npm run build` inside `frontend/` (configured in [package.json](file:///d:/college_projects/major_project/Amica/frontend/package.json#L8)).
+
+**Summary:** TypeScript compilation (`tsc`) and Vite production bundle (`vite build` v8.3.1) succeeded in **655 ms**, transforming **26 modules** (exit code `0`).
+
+```text
+> frontend@0.0.0 build
+> tsc && vite build
+
+vite v8.3.1 building client environment for production...
+transforming...
+✓ 26 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                   0.95 kB │ gzip:   0.51 kB
+dist/assets/index-CiufgiRi.css   51.21 kB │ gzip:   8.83 kB
+dist/assets/index-D_JLhubh.js   351.00 kB │ gzip: 108.03 kB
+
+✓ built in 655ms
+```
+
+Let me know if you want me to fix that date-hardcoding in [test_health_wellness.py](file:///d:/college_projects/major_project/Amica/backend/tests/test_health_wellness.py#L782) or help draft Section VI (`VI.A–VI.C`).
