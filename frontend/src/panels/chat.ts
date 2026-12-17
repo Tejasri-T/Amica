@@ -21,6 +21,7 @@ import {
   type ChatMessage,
 } from '../state';
 import { fetchBriefing, initBriefingSlot, isBriefingVisible } from './briefing';
+import { computeTextareaLayout, getChatInputKeyAction } from './chatInputUtils';
 import { markHealthCacheDirty } from './health';
 
 let panelEl: HTMLElement | null = null;
@@ -28,7 +29,7 @@ let messagesContainer: HTMLElement | null = null;
 let briefingSlot: HTMLElement | null = null;
 let errorSlot: HTMLElement | null = null;
 let msgCountEl: HTMLElement | null = null;
-let chatInputEl: HTMLInputElement | null = null;
+let chatInputEl: HTMLTextAreaElement | null = null;
 let micBtnEl: HTMLButtonElement | null = null;
 let sendBtnEl: HTMLButtonElement | null = null;
 let voiceBarSlot: HTMLElement | null = null;
@@ -54,6 +55,14 @@ function scrollToBottom(): void {
   if (messagesContainer) {
     messagesContainer.scrollTop = messagesContainer.scrollHeight;
   }
+}
+
+function resizeChatInput(): void {
+  if (!chatInputEl) return;
+  chatInputEl.style.height = 'auto';
+  const { heightPx, overflowY } = computeTextareaLayout(chatInputEl.scrollHeight);
+  chatInputEl.style.height = heightPx > 0 ? `${heightPx}px` : '';
+  chatInputEl.style.overflowY = overflowY;
 }
 
 function isVoiceBusy(): boolean {
@@ -654,6 +663,7 @@ export async function sendChatMessage(overrideText?: string): Promise<void> {
 
   if (!overrideText && chatInputEl) {
     chatInputEl.value = '';
+    resizeChatInput();
   }
 
   // Remove welcome view before appending user bubble
@@ -902,11 +912,11 @@ export function initChatPanel(container: HTMLElement): void {
   voiceBarSlot.style.display = 'none';
 
   const wrapper = el('div', { className: 'chat-input-wrapper' });
-  chatInputEl = el('input', {
+  chatInputEl = el('textarea', {
     className: 'chat-input',
     id: 'chat-input',
     attrs: {
-      type: 'text',
+      rows: '1',
       placeholder: 'Restoring conversation history...',
       autocomplete: 'off',
     },
@@ -931,7 +941,7 @@ export function initChatPanel(container: HTMLElement): void {
 
   const hint = el('div', {
     className: 'chat-input-hint',
-    text: 'PRESS ENTER TO SEND · CLICK MIC FOR VOICE · POWERED BY LANGGRAPH',
+    text: 'PRESS ENTER TO SEND · SHIFT+ENTER FOR NEW LINE · CLICK MIC FOR VOICE',
   });
   inputArea.append(voiceErrorSlot, voiceBarSlot, wrapper, hint);
 
@@ -961,6 +971,7 @@ export function initChatPanel(container: HTMLElement): void {
           void sendChatMessage(clean);
         } else if (chatInputEl) {
           chatInputEl.value = mergeTranscriptIntoDraft(chatInputEl.value, clean);
+          resizeChatInput();
           updateHeaderControls();
           chatInputEl.focus();
           const endPos = chatInputEl.value.length;
@@ -978,9 +989,18 @@ export function initChatPanel(container: HTMLElement): void {
   }
 
   // Attach listeners ONCE on panel root and input
+  chatInputEl.addEventListener('input', resizeChatInput);
+
   chatInputEl.addEventListener('keydown', (event: KeyboardEvent) => {
-    if (event.key === 'Enter' && !event.shiftKey && !state.isStreaming && !isVoiceBusy()) {
+    const action = getChatInputKeyAction(event, {
+      isStreaming: state.isStreaming,
+      isVoiceBusy: isVoiceBusy(),
+      isHistoryLoading: state.historyLoading,
+    });
+    if (event.key === 'Enter' && !event.shiftKey && !(event.isComposing || event.keyCode === 229)) {
       event.preventDefault();
+    }
+    if (action === 'submit') {
       void sendChatMessage();
     }
   });
