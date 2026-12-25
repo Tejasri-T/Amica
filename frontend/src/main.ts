@@ -12,6 +12,7 @@ import {
 import { ICONS } from './icons';
 import { fetchBriefing } from './panels/briefing';
 import { fetchChatHistory, initChatPanel, updateChatVibePill } from './panels/chat';
+import { initEmailPanel, refreshEmailPanel } from './panels/email';
 import { initHealthPanel, leaveHealthPanel, openHealthPanel } from './panels/health';
 import { fetchMemories, initMemoryPanel } from './panels/memory';
 import { fetchSchedule, initSchedulePanel } from './panels/schedule';
@@ -114,6 +115,8 @@ export function switchTab(
     void fetchTasks();
   } else if (tab === 'calendar') {
     void fetchSchedule();
+  } else if (tab === 'email') {
+    void refreshEmailPanel();
   } else if (tab === 'health') {
     openHealthPanel();
   } else if (tab === 'memory') {
@@ -231,6 +234,7 @@ function mountAppShell(): void {
     createSidebarItem('chat', ICONS.chat, 'Chat', 'nav-chat'),
     createSidebarItem('tasks', ICONS.tasks, 'Tasks', 'nav-tasks'),
     createSidebarItem('calendar', ICONS.calendar, 'Schedule', 'nav-calendar'),
+    createSidebarItem('email', ICONS.mail, 'Email', 'nav-email'),
     createSidebarItem('health', ICONS.health, 'Health', 'nav-health')
   );
 
@@ -266,6 +270,7 @@ function mountAppShell(): void {
   const chatPanel = el('section', { className: 'hud-chat', id: 'panel-chat' });
   const tasksPanel = el('section', { className: 'hud-panel', id: 'panel-tasks' });
   const schedulePanel = el('section', { className: 'hud-panel', id: 'panel-schedule' });
+  const emailPanel = el('section', { className: 'hud-panel', id: 'panel-email' });
   const healthPanel = el('section', { className: 'hud-panel', id: 'panel-health' });
   const memoryPanel = el('section', { className: 'hud-panel', id: 'panel-memory' });
   const settingsPanel = el('section', { className: 'hud-panel', id: 'panel-settings' });
@@ -273,13 +278,15 @@ function mountAppShell(): void {
   panelContainers.chat = chatPanel;
   panelContainers.tasks = tasksPanel;
   panelContainers.calendar = schedulePanel;
+  panelContainers.email = emailPanel;
   panelContainers.health = healthPanel;
   panelContainers.memory = memoryPanel;
   panelContainers.settings = settingsPanel;
 
-  initChatPanel(chatPanel);
+  initChatPanel(chatPanel, () => switchTab('email'));
   initTasksPanel(tasksPanel);
   initSchedulePanel(schedulePanel);
+  initEmailPanel(emailPanel);
   initHealthPanel(healthPanel);
   initMemoryPanel(memoryPanel);
   initSettingsPanel(settingsPanel, () => switchTab('chat'));
@@ -290,6 +297,7 @@ function mountAppShell(): void {
     chatPanel,
     tasksPanel,
     schedulePanel,
+    emailPanel,
     healthPanel,
     memoryPanel,
     settingsPanel

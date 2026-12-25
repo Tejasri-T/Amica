@@ -35,10 +35,24 @@ current_user_id_var: contextvars.ContextVar[str] = contextvars.ContextVar(
     default="default_user",
 )
 
+# Scopes foreground tool calls to the active LangGraph conversation thread_id
+current_chat_thread_id_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "current_chat_thread_id",
+    default=None,
+)
+
 
 def get_scoped_user_id() -> str:
     """Return the current request-scoped user_id (defaulting to 'default_user')."""
     return current_user_id_var.get() or "default_user"
+
+
+def get_scoped_chat_thread_id() -> Optional[str]:
+    """Return the current request-scoped chat thread_id, if running inside a chat turn."""
+    raw = current_chat_thread_id_var.get()
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return None
 
 
 # ---------------------------------------------------------------------------
