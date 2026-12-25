@@ -80,6 +80,10 @@ from database import (
     upsert_user_preferences,
     validate_memory_category,
 )
+from email_service.memory_store import get_email_briefing_signals
+from email_service.pending_actions import list_pending_action_records
+from email_service.router import router as email_router
+from email_service.sync_engine import start_email_monitor, stop_email_monitor
 from llm_router import get_router_registry
 from memory_tools import (
     _is_short_confirmation,
@@ -730,8 +734,10 @@ async def lifespan(app: FastAPI):
     init_db()
     _apply_persisted_llm_preferences()
     await initialize_graph()
+    start_email_monitor()
     print("[OK] Amica backend ready!")
     yield
+    await stop_email_monitor()
     await shutdown_graph()
     print("[*] Shutting down Amica backend.")
 
@@ -754,6 +760,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(email_router)
+
 
 # ---------------------------------------------------------------------------
 # Request / Response Models
@@ -771,6 +779,7 @@ class ChatResponse(BaseModel):
     saved_vibe: str = "warm"
     vibe_override: Optional[str] = None
     effective_vibe: str = "warm"
+    pending_email_actions: list[dict[str, Any]] = []
 
 
 class PersonalityPresetResponse(BaseModel):
@@ -1091,12 +1100,48 @@ async def get_briefing(
         raise HTTPException(status_code=500, detail="Database error")
 
     if not signals.get("has_signals"):
+        email_signals = get_email_briefing_signals(user_id)
+        has_email_briefing = bool(
+            email_signals["unread_urgent_alerts"]
+            or email_signals["pending_task_proposals"] > 0
+        )
+        if not has_email_briefing:
+            return {
+                "has_briefing": False,
+                "signal_fingerprint": None,
+                "items": [],
+                "summary": None,
+                "suggestions": [],
+            }
+        items = []
+        for alert in email_signals["unread_urgent_alerts"]:
+            items.append(
+                {
+                    "type": "email_alert",
+                    "title": alert["title"],
+                    "message": f"Urgent email: '{alert['title']}'",
+                    "level": alert["level"],
+                }
+            )
+        if email_signals["pending_task_proposals"] > 0:
+            n_prop = email_signals["pending_task_proposals"]
+            items.append(
+                {
+                    "type": "email_proposal",
+                    "title": f"{n_prop} pending email task proposal{'s' if n_prop != 1 else ''}",
+                    "message": f"You have {n_prop} email-derived task proposal{'s' if n_prop != 1 else ''} awaiting review.",
+                }
+            )
+        fp = hashlib.sha256(
+            json.dumps(email_signals, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
         return {
-            "has_briefing": False,
-            "signal_fingerprint": None,
-            "items": [],
-            "summary": None,
-            "suggestions": [],
+            "has_briefing": True,
+            "signal_fingerprint": fp,
+            "items": items,
+            "summary": items[0]["message"] if items else "Check your email inbox for updates.",
+            "suggestions": ["Review my urgent emails", "Check email task proposals"],
+            "email_signals": email_signals,
         }
 
     signal_fingerprint = signals["signal_fingerprint"]
@@ -1134,6 +1179,20 @@ async def get_briefing(
         "summary": summary,
         "suggestions": suggestions,
     }
+    try:
+        email_signals = get_email_briefing_signals(user_id)
+        for alert in email_signals["unread_urgent_alerts"][:2]:
+            items.append(
+                {
+                    "type": "email_alert",
+                    "title": alert["title"],
+                    "message": f"Urgent email: '{alert['title']}'",
+                    "level": alert["level"],
+                }
+            )
+        payload["email_signals"] = email_signals
+    except Exception:
+        logger.debug("Email signals unavailable during briefing", exc_info=True)
     if llm_succeeded:
         _set_cached_briefing(cache_key, payload)
     return payload
@@ -1184,6 +1243,25 @@ async def put_personality_preferences_endpoint(
 # ---------------------------------------------------------------------------
 # Chat Routes
 # ---------------------------------------------------------------------------
+def _get_chat_pending_email_actions(user_id: str, thread_id: str) -> list[dict[str, Any]]:
+    """Return active (including in-flight/send_unknown/failed) pending actions for a chat thread."""
+    try:
+        return list_pending_action_records(
+            user_id,
+            status="active",
+            chat_thread_id=thread_id,
+            include_in_flight=True,
+            ascending=True,
+        )
+    except Exception:
+        logger.warning(
+            "Failed to load pending email actions for thread_id=%s",
+            thread_id,
+            exc_info=True,
+        )
+        return []
+
+
 @app.post("/chat", response_model=ChatResponse)
 async def chat(
     request: ChatRequest,
@@ -1199,7 +1277,10 @@ async def chat(
 
     cache_key, cached_response = await _reserve_chat_request(user_id, request.request_id)
     if cached_response is not None:
-        return ChatResponse(**cached_response)
+        fresh_pending = _get_chat_pending_email_actions(
+            user_id, cached_response.get("thread_id", thread_id)
+        )
+        return ChatResponse(**{**cached_response, "pending_email_actions": fresh_pending})
 
     token = current_user_id_var.set(user_id)
     completed = False
@@ -1211,6 +1292,7 @@ async def chat(
             )
             response = await run_agent(request.message, thread_id=thread_id)
             vibe_state = await agent.get_thread_vibe_state(thread_id, user_id=user_id)
+        pending_email_actions = _get_chat_pending_email_actions(user_id, thread_id)
         payload = {
             "response": response,
             "timestamp": _iso_now(),
@@ -1218,6 +1300,7 @@ async def chat(
             "saved_vibe": vibe_state["saved_vibe"],
             "vibe_override": vibe_state["vibe_override"],
             "effective_vibe": vibe_state["effective_vibe"],
+            "pending_email_actions": pending_email_actions,
         }
         await _complete_chat_request(cache_key, payload)
         completed = True
@@ -1254,6 +1337,10 @@ async def chat_stream(
 
     cache_key, cached_response = await _reserve_chat_request(user_id, request.request_id)
     if cached_response is not None:
+        replay_thread_id = cached_response.get("thread_id", thread_id)
+        # Always replace pending_email_actions with live DB state on replay.
+        fresh_pending = _get_chat_pending_email_actions(user_id, replay_thread_id)
+
         async def cached_event_generator():
             cached_text = cached_response.get("response") or ""
             if cached_text:
@@ -1261,7 +1348,8 @@ async def chat_stream(
             done_payload = {
                 "done": True,
                 "timestamp": cached_response.get("timestamp", _iso_now()),
-                "thread_id": cached_response.get("thread_id", thread_id),
+                "thread_id": replay_thread_id,
+                "pending_email_actions": fresh_pending,
             }
             if "effective_vibe" in cached_response:
                 done_payload["saved_vibe"] = cached_response.get("saved_vibe")
@@ -1297,6 +1385,7 @@ async def chat_stream(
                 vibe_state = await agent.get_thread_vibe_state(thread_id, user_id=user_id)
 
             ts = _iso_now()
+            pending_email_actions = _get_chat_pending_email_actions(user_id, thread_id)
             await _complete_chat_request(
                 cache_key,
                 {
@@ -1316,7 +1405,7 @@ async def chat_stream(
                 prev_assistant_question=prev_assistant_question,
             )
             yield (
-                f"data: {json.dumps({'done': True, 'timestamp': ts, 'thread_id': thread_id, 'saved_vibe': vibe_state['saved_vibe'], 'vibe_override': vibe_state['vibe_override'], 'effective_vibe': vibe_state['effective_vibe']})}\n\n"
+                f"data: {json.dumps({'done': True, 'timestamp': ts, 'thread_id': thread_id, 'saved_vibe': vibe_state['saved_vibe'], 'vibe_override': vibe_state['vibe_override'], 'effective_vibe': vibe_state['effective_vibe'], 'pending_email_actions': pending_email_actions})}\n\n"
             )
         except (asyncio.CancelledError, GeneratorExit):
             with anyio.CancelScope(shield=True):
@@ -1365,10 +1454,12 @@ async def get_chat_history(
             user_id=user_id,
             vibe_override=snapshot["vibe_override"],
         )
+        pending_email_actions = _get_chat_pending_email_actions(user_id, thread_id)
         return {
             "thread_id": thread_id,
             "messages": snapshot["messages"],
             "exists": snapshot["exists"],
+            "pending_email_actions": pending_email_actions,
             **vibe_state,
         }
     except HTTPException:

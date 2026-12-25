@@ -169,6 +169,13 @@ class Task(Base):
         nullable=True,
         unique=True,
     )
+    tags_json = Column(Text, nullable=False, default="[]", server_default="[]")
+    source_type = Column(String(30), nullable=True)
+    source_provider = Column(String(40), nullable=True)
+    source_account_id = Column(String(120), nullable=True)
+    source_thread_id = Column(String(255), nullable=True)
+    source_message_id = Column(String(255), nullable=True)
+    source_status = Column(String(30), nullable=True)
     created_at = Column(DateTime, default=utcnow)
     updated_at = Column(DateTime, default=utcnow, onupdate=utcnow)
 
@@ -189,6 +196,13 @@ class Task(Base):
             "spawned_from_task_id": (
                 str(self.spawned_from_task_id) if self.spawned_from_task_id else None
             ),
+            "tags": _safe_json_loads(self.tags_json, []) if self.tags_json else [],
+            "source_type": self.source_type,
+            "source_provider": self.source_provider,
+            "source_account_id": self.source_account_id,
+            "source_thread_id": self.source_thread_id,
+            "source_message_id": self.source_message_id,
+            "source_status": self.source_status,
             "created_at": self.created_at.isoformat() if self.created_at else None,
             "updated_at": self.updated_at.isoformat() if self.updated_at else None,
         }
@@ -616,12 +630,99 @@ class MealCalculationDraft(Base):
 # ---------------------------------------------------------------------------
 def init_db() -> None:
     """Create all tables if they don't exist and apply safe column upgrades."""
+    try:
+        import email_service.models  # noqa: F401
+    except Exception:
+        pass
     Base.metadata.create_all(bind=engine)
     _migrate_duration_column_if_needed()
     _migrate_task_phase_c_columns()
+    _migrate_task_email_source_columns()
+    _migrate_email_pending_action_columns()
     _migrate_meal_log_calc_id_index()
     _seed_existing_users()
     print("[OK] Database tables created/verified.")
+
+
+def _migrate_email_pending_action_columns() -> None:
+    """Idempotently upgrade email_pending_actions for in-chat approval & atomic send lifecycle."""
+    inspector = inspect(engine)
+    if not inspector.has_table("email_pending_actions"):
+        return
+
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as conn:
+            stmts = (
+                "ALTER TABLE email_pending_actions ADD COLUMN IF NOT EXISTS chat_thread_id VARCHAR(120)",
+                "ALTER TABLE email_pending_actions ADD COLUMN IF NOT EXISTS client_message_id VARCHAR(255)",
+                "ALTER TABLE email_pending_actions ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMP",
+                "ALTER TABLE email_pending_actions ADD COLUMN IF NOT EXISTS last_error VARCHAR(300)",
+                "ALTER TABLE email_pending_actions ALTER COLUMN status TYPE VARCHAR(30)",
+                (
+                    "CREATE INDEX IF NOT EXISTS ix_email_pending_action_user_chat_status "
+                    "ON email_pending_actions (user_id, chat_thread_id, status)"
+                ),
+            )
+            for stmt in stmts:
+                conn.execute(text(stmt))
+        return
+
+    if engine.dialect.name == "sqlite":
+        existing_cols = {
+            col["name"] for col in inspector.get_columns("email_pending_actions")
+        }
+        additions = (
+            ("chat_thread_id", "VARCHAR(120)"),
+            ("client_message_id", "VARCHAR(255)"),
+            ("claimed_at", "DATETIME"),
+            ("last_error", "VARCHAR(300)"),
+        )
+        with engine.begin() as conn:
+            for col_name, col_def in additions:
+                if col_name not in existing_cols:
+                    conn.execute(
+                        text(f"ALTER TABLE email_pending_actions ADD COLUMN {col_name} {col_def}")
+                    )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_email_pending_action_user_chat_status "
+                    "ON email_pending_actions (user_id, chat_thread_id, status)"
+                )
+            )
+
+
+def _migrate_task_email_source_columns() -> None:
+    """Idempotently add email source-linking and tags columns to tasks."""
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as conn:
+            stmts = (
+                "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS tags_json TEXT NOT NULL DEFAULT '[]'",
+                "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_type VARCHAR(30)",
+                "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_provider VARCHAR(40)",
+                "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_account_id VARCHAR(120)",
+                "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_thread_id VARCHAR(255)",
+                "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_message_id VARCHAR(255)",
+                "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS source_status VARCHAR(30)",
+            )
+            for stmt in stmts:
+                conn.execute(text(stmt))
+        return
+
+    if engine.dialect.name == "sqlite":
+        existing_cols = {col["name"] for col in inspect(engine).get_columns("tasks")}
+        additions = (
+            ("tags_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("source_type", "VARCHAR(30)"),
+            ("source_provider", "VARCHAR(40)"),
+            ("source_account_id", "VARCHAR(120)"),
+            ("source_thread_id", "VARCHAR(255)"),
+            ("source_message_id", "VARCHAR(255)"),
+            ("source_status", "VARCHAR(30)"),
+        )
+        with engine.begin() as conn:
+            for col_name, col_def in additions:
+                if col_name not in existing_cols:
+                    conn.execute(text(f"ALTER TABLE tasks ADD COLUMN {col_name} {col_def}"))
 
 
 def _migrate_meal_log_calc_id_index() -> None:
@@ -1120,9 +1221,16 @@ def create_task_record(
     priority: str = "medium",
     recurrence: str = "none",
     depends_on_ids: Optional[list[str]] = None,
+    tags: Optional[list[str]] = None,
+    source_type: Optional[str] = None,
+    source_provider: Optional[str] = None,
+    source_account_id: Optional[str] = None,
+    source_thread_id: Optional[str] = None,
+    source_message_id: Optional[str] = None,
+    source_status: Optional[str] = None,
 ) -> tuple[dict, dict]:
     """
-    Create a task with optional recurrence and dependencies.
+    Create a task with optional recurrence, dependencies, and external source links.
     Scheduling overlaps are non-blocking and returned as structured warnings.
     Returns (task_dict, overlap_info).
     """
@@ -1133,6 +1241,11 @@ def create_task_record(
     task_priority = parse_priority(priority)
     norm_recurrence = validate_recurrence(recurrence)
     duration = max(1, int(duration_minutes))
+    norm_tags: list[str] = []
+    for raw_tag in tags or []:
+        t = str(raw_tag or "").strip().lower()
+        if t and t not in norm_tags:
+            norm_tags.append(t)
 
     with get_db_session() as session:
         new_id = uuid.uuid4()
@@ -1160,6 +1273,13 @@ def create_task_record(
             priority=task_priority,
             status=TaskStatus.pending,
             recurrence=norm_recurrence,
+            tags_json=json.dumps(norm_tags),
+            source_type=source_type,
+            source_provider=source_provider,
+            source_account_id=source_account_id,
+            source_thread_id=source_thread_id,
+            source_message_id=source_message_id,
+            source_status=source_status,
         )
         session.add(new_task)
         session.flush()
@@ -1296,6 +1416,9 @@ def update_task_record(
     status: Optional[str] = None,
     recurrence: Optional[str] = None,
     depends_on_ids: Optional[list[str]] = None,
+    tags: Optional[list[str]] = None,
+    source_status: Optional[str] = None,
+    source_message_id: Optional[str] = None,
 ) -> tuple[Optional[dict], Optional[dict], str]:
     """
     Update a task atomically. Validates dependencies (with DFS cycle check)
@@ -1367,6 +1490,17 @@ def update_task_record(
                 pass
         if norm_recurrence is not None:
             task.recurrence = norm_recurrence
+        if tags is not None:
+            norm_tags: list[str] = []
+            for raw_tag in tags:
+                t = str(raw_tag or "").strip().lower()
+                if t and t not in norm_tags:
+                    norm_tags.append(t)
+            task.tags_json = json.dumps(norm_tags)
+        if source_status is not None:
+            task.source_status = source_status
+        if source_message_id is not None:
+            task.source_message_id = source_message_id
 
         if dep_uuids is not None:
             _replace_task_dependencies(session, parsed_id, dep_uuids)

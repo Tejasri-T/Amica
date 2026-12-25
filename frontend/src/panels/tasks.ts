@@ -49,6 +49,19 @@ function createTaskCard(task: TaskItem, isCompleted = false): HTMLElement {
     el('span', { className: 'task-badge task-badge-status', text: statusLabel })
   );
 
+  if (task.tags?.includes('email') || task.source_type === 'email') {
+    meta.appendChild(el('span', { className: 'task-badge task-badge-email', text: 'EMAIL' }));
+    if (task.source_status && task.source_status !== 'available') {
+      meta.appendChild(
+        el('span', {
+          className: 'task-badge task-badge-source-warn',
+          text: `SOURCE: ${task.source_status.replace('_', ' ').toUpperCase()}`,
+          title: 'The original email is unavailable or access was revoked. Your task remains intact.',
+        })
+      );
+    }
+  }
+
   if (dateStr) {
     const dateEl = el('span', { className: 'task-card-date' });
     const clockIcon = el('span');

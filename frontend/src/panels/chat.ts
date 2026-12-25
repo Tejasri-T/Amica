@@ -1,6 +1,12 @@
+import {
+  clearApprovalDraftCache,
+  createEmailApprovalCard,
+} from '../components/emailApprovalCard';
+import { mergePendingActionsWithReceipts } from '../components/emailApprovalUtils';
 import { clearChildren, createSidebarToggleButton, el, setStaticSvg } from '../dom';
 import { ICONS } from '../icons';
 import { attachStreamingCursor, renderMarkdownInto } from '../markdown';
+import type { EmailPendingActionItem } from '../services/email';
 import {
   AudioRecorderController,
   formatElapsedSeconds,
@@ -26,6 +32,9 @@ import { markHealthCacheDirty } from './health';
 
 let panelEl: HTMLElement | null = null;
 let messagesContainer: HTMLElement | null = null;
+let messageListEl: HTMLElement | null = null;
+let pendingActionsSlot: HTMLElement | null = null;
+let onOpenEmailPanel: (() => void) | null = null;
 let briefingSlot: HTMLElement | null = null;
 let errorSlot: HTMLElement | null = null;
 let msgCountEl: HTMLElement | null = null;
@@ -296,8 +305,11 @@ function updateHeaderControls(): void {
   renderVoiceErrorBanner();
 }
 
-function createMessageElement(msg: ChatMessage): HTMLElement {
-  const wrap = el('div', { className: `chat-message ${msg.role}` });
+function createMessageElement(msg: ChatMessage, msgIndex: number): HTMLElement {
+  const wrap = el('div', {
+    className: `chat-message ${msg.role}`,
+    attrs: { 'data-msg-index': String(msgIndex) },
+  });
   const sender = el('div', {
     className: 'message-sender',
     text: msg.role === 'user' ? 'YOU' : 'AMICA',
@@ -312,6 +324,53 @@ function createMessageElement(msg: ChatMessage): HTMLElement {
   const timeEl = el('div', { className: 'message-time', text: msg.timestamp });
   wrap.append(sender, bubble, timeEl);
   return wrap;
+}
+
+function handlePendingActionUpdated(updated: EmailPendingActionItem): void {
+  const idx = state.pendingEmailActions.findIndex((a) => a.id === updated.id);
+  if (idx >= 0) {
+    state.pendingEmailActions[idx] = updated;
+  } else {
+    state.pendingEmailActions.push(updated);
+  }
+  renderPendingEmailActions();
+}
+
+export function renderPendingEmailActions(): void {
+  if (!pendingActionsSlot) return;
+  clearChildren(pendingActionsSlot);
+
+  if (state.historyLoading || state.pendingEmailActions.length === 0) {
+    pendingActionsSlot.style.display = 'none';
+    return;
+  }
+
+  for (const action of state.pendingEmailActions) {
+    pendingActionsSlot.appendChild(
+      createEmailApprovalCard(
+        action,
+        {
+          onActionUpdated: handlePendingActionUpdated,
+          onOpenEmailSettings: onOpenEmailPanel ?? undefined,
+        },
+        { variant: 'chat' },
+      ),
+    );
+  }
+  pendingActionsSlot.style.display = 'flex';
+}
+
+function syncPendingEmailActionsFromServer(raw: unknown): void {
+  if (!Array.isArray(raw)) return;
+  const incoming = raw.filter(
+    (item): item is EmailPendingActionItem =>
+      Boolean(item) && typeof item === 'object' && typeof (item as { id?: unknown }).id === 'string',
+  );
+  state.pendingEmailActions = mergePendingActionsWithReceipts(
+    state.pendingEmailActions,
+    incoming,
+  );
+  renderPendingEmailActions();
 }
 
 function createWelcomeView(): HTMLElement {
@@ -391,31 +450,35 @@ export function renderStreamErrorBanner(): void {
 }
 
 export function renderChatMessages(): void {
-  if (!messagesContainer) return;
-  clearChildren(messagesContainer);
+  if (!messageListEl) return;
+  clearChildren(messageListEl);
 
   if (state.historyLoading) {
-    messagesContainer.appendChild(createHydratingView());
+    messageListEl.appendChild(createHydratingView());
   } else if (state.messages.length === 0) {
-    messagesContainer.appendChild(createWelcomeView());
+    messageListEl.appendChild(createWelcomeView());
   } else {
-    for (const msg of state.messages) {
-      messagesContainer.appendChild(createMessageElement(msg));
-    }
+    state.messages.forEach((msg, idx) => {
+      messageListEl?.appendChild(createMessageElement(msg, idx));
+    });
   }
 
+  renderPendingEmailActions();
   updateHeaderControls();
   renderStreamErrorBanner();
   scrollToBottom();
 }
 
-function buildStreamingAssistantElements(): {
+function buildStreamingAssistantElements(msgIndex: number): {
   root: HTMLElement;
   bubble: HTMLElement;
   cursor: HTMLElement;
   timeEl: HTMLElement;
 } {
-  const root = el('div', { className: 'chat-message assistant' });
+  const root = el('div', {
+    className: 'chat-message assistant',
+    attrs: { 'data-msg-index': String(msgIndex) },
+  });
   const sender = el('div', { className: 'message-sender', text: 'AMICA' });
   const bubble = el('div', {
     className: 'message-bubble markdown-body streaming',
@@ -478,11 +541,15 @@ async function* streamMessage(
           saved_vibe?: unknown;
           vibe_override?: unknown;
           effective_vibe?: unknown;
+          pending_email_actions?: unknown;
         };
         if (data.token) {
           yield data.token;
         } else if (data.done) {
           syncVibeMetadata(data.saved_vibe, data.vibe_override);
+          if (data.pending_email_actions !== undefined) {
+            syncPendingEmailActionsFromServer(data.pending_email_actions);
+          }
           return;
         } else if (data.error) {
           throw new Error(data.error);
@@ -502,7 +569,7 @@ async function executeStreamAttempt(
   requestId: string,
   existingAssistantIndex: number | null
 ): Promise<void> {
-  if (!messagesContainer) return;
+  if (!messageListEl) return;
 
   state.isStreaming = true;
   state.streamError = null;
@@ -510,7 +577,7 @@ async function executeStreamAttempt(
   updateHeaderControls();
 
   // Remove welcome screen if it is currently displayed
-  const welcome = messagesContainer.querySelector('.welcome-screen');
+  const welcome = messageListEl.querySelector('.welcome-screen');
   if (welcome) welcome.remove();
 
   let assistantMsg: ChatMessage;
@@ -528,12 +595,14 @@ async function executeStreamAttempt(
     assistantIndex = existingAssistantIndex;
     assistantMsg = state.messages[assistantIndex];
     assistantMsg.content = '';
-    const existingDom = messagesContainer.children[assistantIndex] as HTMLElement | undefined;
-    const built = buildStreamingAssistantElements();
+    const existingDom = messageListEl.querySelector<HTMLElement>(
+      `[data-msg-index="${assistantIndex}"]`,
+    );
+    const built = buildStreamingAssistantElements(assistantIndex);
     if (existingDom) {
-      messagesContainer.replaceChild(built.root, existingDom);
+      messageListEl.replaceChild(built.root, existingDom);
     } else {
-      messagesContainer.appendChild(built.root);
+      messageListEl.appendChild(built.root);
     }
     ({ bubble, cursor, timeEl } = built);
   } else {
@@ -544,8 +613,8 @@ async function executeStreamAttempt(
     };
     state.messages.push(assistantMsg);
     assistantIndex = state.messages.length - 1;
-    const built = buildStreamingAssistantElements();
-    messagesContainer.appendChild(built.root);
+    const built = buildStreamingAssistantElements(assistantIndex);
+    messageListEl.appendChild(built.root);
     ({ bubble, cursor, timeEl } = built);
   }
 
@@ -616,9 +685,15 @@ async function executeStreamAttempt(
     let keptIndex: number | null = assistantIndex;
     if (!receivedTokens && !assistantMsg.content) {
       // Remove empty assistant placeholder so retry/stop stays tidy
-      const domNode = messagesContainer.children[assistantIndex];
+      const domNode = messageListEl.querySelector(`[data-msg-index="${assistantIndex}"]`);
       if (domNode) domNode.remove();
       state.messages.splice(assistantIndex, 1);
+      // Re-index remaining nodes so subsequent lookups stay accurate
+      Array.from(messageListEl.querySelectorAll<HTMLElement>('[data-msg-index]')).forEach(
+        (node, idx) => {
+          node.dataset.msgIndex = String(idx);
+        },
+      );
       keptIndex = null;
     } else {
       renderStreamingMarkdown(false);
@@ -667,7 +742,7 @@ export async function sendChatMessage(overrideText?: string): Promise<void> {
   }
 
   // Remove welcome view before appending user bubble
-  const welcome = messagesContainer?.querySelector('.welcome-screen');
+  const welcome = messageListEl?.querySelector('.welcome-screen');
   if (welcome) welcome.remove();
 
   const userMsg: ChatMessage = {
@@ -676,8 +751,8 @@ export async function sendChatMessage(overrideText?: string): Promise<void> {
     timestamp: getTimeString(),
   };
   state.messages.push(userMsg);
-  if (messagesContainer) {
-    messagesContainer.appendChild(createMessageElement(userMsg));
+  if (messageListEl) {
+    messageListEl.appendChild(createMessageElement(userMsg, state.messages.length - 1));
   }
   updateHeaderControls();
   scrollToBottom();
@@ -722,12 +797,17 @@ export async function fetchChatHistory(): Promise<void> {
       messages?: unknown;
       saved_vibe?: unknown;
       vibe_override?: unknown;
+      pending_email_actions?: unknown;
     };
     syncVibeMetadata(data.saved_vibe, data.vibe_override ?? null);
     state.messages = parseHistoryMessages(data.messages);
+    state.pendingEmailActions = [];
+    clearApprovalDraftCache();
+    syncPendingEmailActionsFromServer(data.pending_email_actions ?? []);
   } catch (err) {
     console.warn('Could not load chat history:', err);
     state.messages = [];
+    state.pendingEmailActions = [];
   } finally {
     state.historyLoading = false;
     renderChatMessages();
@@ -774,6 +854,7 @@ export async function loadThreadById(rawThreadId: string): Promise<void> {
       saved_vibe?: unknown;
       vibe_override?: unknown;
       exists?: unknown;
+      pending_email_actions?: unknown;
     };
     try {
       data = (await res.json()) as {
@@ -781,6 +862,7 @@ export async function loadThreadById(rawThreadId: string): Promise<void> {
         saved_vibe?: unknown;
         vibe_override?: unknown;
         exists?: unknown;
+        pending_email_actions?: unknown;
       };
     } catch {
       throw new Error('Failed to load thread (server error).');
@@ -801,6 +883,9 @@ export async function loadThreadById(rawThreadId: string): Promise<void> {
     writeStorage(THREAD_STORAGE_KEY, targetId);
     state.messages = loadedMessages;
     state.streamError = null;
+    state.pendingEmailActions = [];
+    clearApprovalDraftCache();
+    syncPendingEmailActionsFromServer(data.pending_email_actions ?? []);
     syncVibeMetadata(data.saved_vibe, data.vibe_override ?? null);
     renderChatMessages();
   } finally {
@@ -817,6 +902,8 @@ export function startNewConversation(onSwitchToChat?: () => void): void {
   state.streamError = null;
   state.historyLoading = false;
   state.threadVibeOverride = null;
+  state.pendingEmailActions = [];
+  clearApprovalDraftCache();
   for (const listener of newConversationListeners) {
     listener();
   }
@@ -837,6 +924,8 @@ export async function clearCurrentThreadContext(): Promise<boolean> {
   state.streamError = null;
   state.historyLoading = false;
   state.threadVibeOverride = null;
+  state.pendingEmailActions = [];
+  clearApprovalDraftCache();
   renderChatMessages();
   return true;
 }
@@ -847,8 +936,9 @@ export function focusChatInputIfReady(): void {
   }
 }
 
-export function initChatPanel(container: HTMLElement): void {
+export function initChatPanel(container: HTMLElement, onOpenEmail?: () => void): void {
   panelEl = container;
+  onOpenEmailPanel = onOpenEmail ?? null;
   clearChildren(panelEl);
 
   // Header
@@ -897,8 +987,15 @@ export function initChatPanel(container: HTMLElement): void {
     updateHeaderControls
   );
 
-  // Messages area
+  // Messages area (message list separated from inline pending email approval cards)
   messagesContainer = el('div', { className: 'chat-messages', id: 'chat-messages' });
+  messageListEl = el('div', { className: 'chat-message-list', id: 'chat-message-list' });
+  pendingActionsSlot = el('div', {
+    className: 'chat-pending-actions',
+    id: 'chat-pending-actions',
+  });
+  pendingActionsSlot.style.display = 'none';
+  messagesContainer.append(messageListEl, pendingActionsSlot);
 
   // Stream error banner slot
   errorSlot = el('div', { className: 'stream-error-slot', id: 'chat-stream-error' });

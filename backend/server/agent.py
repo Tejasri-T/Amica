@@ -50,7 +50,11 @@ from database import (
     resolve_timezone,
 )
 from llm_router import get_routed_chat_llm, get_router_registry
-from memory_tools import current_user_id_var, get_scoped_user_id
+from memory_tools import (
+    current_chat_thread_id_var,
+    current_user_id_var,
+    get_scoped_user_id,
+)
 from personalities import (
     get_personality_preset,
     normalize_vibe,
@@ -218,6 +222,7 @@ Available skills:
 - fitness: Outdoor workout weather and air-quality readiness, MET calorie estimation, workout logging, and body/activity metrics.
 - wellbeing: Sleep, hydration, physical recovery check-ins, educational health condition lookups, profile targets, and editing/undoing wellness logs.
 - planner: Holistic daily/weekly scheduling, workload balancing, and resolving multiple conflicts.
+- email: Email search, Email Memory lookup, original verification, grounded draft/reply composition, staged send approval, follow-ups, and email task proposals.
 
 Skill activation rules:
 - Activate only the skills necessary to fulfill the user's request.
@@ -791,16 +796,21 @@ async def tool_executor(
 ) -> Any:
     """Execute tool calls supporting Command outputs and tracking task write mutations."""
     user_id = _resolve_state_user_id(state)
-    token = current_user_id_var.set(user_id)
+    resolved_config = ensure_config(config)
+    configurable = resolved_config.get("configurable") or {}
+    thread_id_val = configurable.get("thread_id")
+    scoped_thread_id = str(thread_id_val).strip() if thread_id_val else None
+
+    user_token = current_user_id_var.set(user_id)
+    thread_token = current_chat_thread_id_var.set(scoped_thread_id)
     try:
-        resolved_config = ensure_config(config)
-        configurable = resolved_config.get("configurable") or {}
         if "__pregel_runtime" in configurable:
             result = await _tool_node.ainvoke(state, resolved_config)
         else:
             result = await _tool_node._afunc(state, resolved_config, Runtime())
     finally:
-        current_user_id_var.reset(token)
+        current_chat_thread_id_var.reset(thread_token)
+        current_user_id_var.reset(user_token)
 
     tool_messages = _extract_tool_messages_from_result(result)
     did_mutate = any(_did_write_tool_succeed(msg) for msg in tool_messages)
@@ -1594,6 +1604,7 @@ async def run_agent(
         await initialize_graph()
 
     token = current_user_id_var.set(user_id) if user_id is not None else None
+    thread_token = current_chat_thread_id_var.set(thread_id)
     try:
         config = {"configurable": {"thread_id": thread_id}}
         result = await graph.ainvoke(
@@ -1612,6 +1623,7 @@ async def run_agent(
 
         return "I'm sorry, I couldn't process that. Please try again."
     finally:
+        current_chat_thread_id_var.reset(thread_token)
         if token is not None:
             current_user_id_var.reset(token)
 
@@ -1622,13 +1634,15 @@ async def stream_agent(
     user_id: Optional[str] = None,
 ) -> AsyncIterator[str]:
     """
-    Async generator streaming the agent's final response token-by-token.
-    Skips internal tool-call chunks.
+    Async generator streaming ONLY the user-facing agent node response token-by-token.
+    Uses an explicit LangGraph node allowlist and respects `nostream` tags so nested
+    tool/structured-output LLM calls can never leak raw JSON into the chat stream.
     """
     if graph is None:
         await initialize_graph()
 
     token = current_user_id_var.set(user_id) if user_id is not None else None
+    thread_token = current_chat_thread_id_var.set(thread_id)
     try:
         config = {"configurable": {"thread_id": thread_id}}
         inputs = {
@@ -1643,6 +1657,14 @@ async def stream_agent(
             kind = event.get("event")
 
             if kind == "on_chat_model_stream":
+                metadata = event.get("metadata") or {}
+                tags = event.get("tags") or []
+                if (
+                    metadata.get("langgraph_node") not in ("agent_node", "task_agent")
+                    or "nostream" in tags
+                ):
+                    continue
+
                 chunk = event.get("data", {}).get("chunk")
                 if chunk is None:
                     continue
@@ -1667,6 +1689,7 @@ async def stream_agent(
         if token_count == 0 and final_fallback_text:
             yield final_fallback_text
     finally:
+        current_chat_thread_id_var.reset(thread_token)
         if token is not None:
             current_user_id_var.reset(token)
 

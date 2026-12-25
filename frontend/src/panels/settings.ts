@@ -1,6 +1,13 @@
 import { clearChildren, createPanelHeader, el, setStaticSvg } from '../dom';
 import { ICONS, VIBE_ICON_MAP } from '../icons';
 import {
+  disconnectEmail,
+  fetchEmailStatus,
+  fetchGmailAuthUrl,
+  updateEmailSettings,
+  type EmailStatusResponse,
+} from '../services/email';
+import {
   fetchTranscriptionStatus as fetchSttStatus,
   type TranscriptionStatus,
 } from '../services/transcription';
@@ -92,6 +99,96 @@ let llmFeedback: string | null = null;
 let sttStatus: TranscriptionStatus | null = null;
 let sttLoading = false;
 let sttError: string | null = null;
+
+let emailSettingsStatus: EmailStatusResponse | null = null;
+let emailSettingsBusy = false;
+let emailSettingsFeedback: string | null = null;
+
+async function refreshEmailSettingsStatus(): Promise<void> {
+  try {
+    emailSettingsStatus = await fetchEmailStatus();
+  } catch {
+    emailSettingsStatus = null;
+  }
+  renderSettingsPanel();
+}
+
+function renderEmailSettingsCard(): HTMLElement {
+  const card = el('div', { className: 'settings-card', id: 'settings-email-card' });
+  const connected = Boolean(emailSettingsStatus?.connected);
+  const acct = emailSettingsStatus?.account;
+
+  const head = el('div', { className: 'llm-card-header' });
+  const titleWrap = el('div');
+  titleWrap.append(
+    el('div', { className: 'settings-card-title', text: 'Email Integration (Gmail v1)' }),
+    el('div', {
+      className: 'settings-card-desc',
+      text: 'Defaults: Periodic every 180 min · In-app important-only alerts · Event-driven disabled · 30-day metadata window. No permanent local body or snippet storage.',
+    })
+  );
+  head.append(
+    titleWrap,
+    el('span', {
+      className: `settings-health-badge ${connected ? 'health-online' : 'health-warn'}`,
+      text: connected ? 'CONNECTED' : emailSettingsStatus?.oauth_configured ? 'DISCONNECTED' : 'SETUP NEEDED',
+    })
+  );
+  card.appendChild(head);
+
+  if (connected && acct) {
+    card.appendChild(
+      el('div', {
+        className: 'settings-feedback',
+        text: `${acct.account_email} · Check every ${acct.check_interval_minutes} min · ${acct.monitoring_paused ? 'Paused' : 'Active'} · Alerts: ${acct.in_app_alerts_enabled ? acct.alert_threshold : 'off'}`,
+      })
+    );
+    const actions = el('div', { className: 'settings-actions' });
+    const pauseBtn = el('button', {
+      className: 'settings-btn',
+      text: acct.monitoring_paused ? 'RESUME MONITORING' : 'PAUSE MONITORING',
+      attrs: { type: 'button', 'data-action': 'email-settings-toggle-pause' },
+    });
+    pauseBtn.disabled = emailSettingsBusy;
+
+    const disconnectRetainBtn = el('button', {
+      className: 'settings-btn',
+      text: 'DISCONNECT (KEEP MEMORY)',
+      attrs: { type: 'button', 'data-action': 'email-settings-disconnect-retain' },
+    });
+    disconnectRetainBtn.disabled = emailSettingsBusy;
+
+    const disconnectDeleteBtn = el('button', {
+      className: 'settings-btn settings-btn-danger',
+      text: 'DISCONNECT & DELETE MEMORY',
+      attrs: { type: 'button', 'data-action': 'email-settings-disconnect-delete' },
+    });
+    disconnectDeleteBtn.disabled = emailSettingsBusy;
+
+    actions.append(pauseBtn, disconnectRetainBtn, disconnectDeleteBtn);
+    card.appendChild(actions);
+  } else if (emailSettingsStatus?.oauth_configured) {
+    const connectBtn = el('button', {
+      className: 'settings-btn settings-btn-primary',
+      text: 'CONNECT GMAIL',
+      attrs: { type: 'button', 'data-action': 'email-settings-connect' },
+    });
+    connectBtn.disabled = emailSettingsBusy;
+    card.appendChild(connectBtn);
+  } else {
+    card.appendChild(
+      el('div', {
+        className: 'settings-feedback',
+        text: `Configure ${emailSettingsStatus?.missing_env?.join(', ') || 'GOOGLE_OAUTH_CLIENT_ID & GOOGLE_OAUTH_CLIENT_SECRET'} in backend/.env to connect Gmail.`,
+      })
+    );
+  }
+
+  if (emailSettingsFeedback) {
+    card.appendChild(el('div', { className: 'settings-feedback', text: emailSettingsFeedback }));
+  }
+  return card;
+}
 
 const PROVIDERS = ['google', 'openai', 'groq', 'anthropic', 'openai_compatible'] as const;
 
@@ -814,6 +911,7 @@ export function renderSettingsPanel(): void {
 
   grid.append(
     renderPersonalityCard(),
+    renderEmailSettingsCard(),
     threadCard,
     healthCard,
     renderVoiceInputCard(),
@@ -956,6 +1054,7 @@ export async function runBackendHealthCheck(): Promise<void> {
       err instanceof Error ? `Check failed: ${err.message}` : 'Backend unreachable.';
   }
   renderSettingsPanel();
+  void refreshEmailSettingsStatus();
 }
 
 export async function fetchTranscriptionStatus(): Promise<void> {
@@ -1093,6 +1192,7 @@ function cancelLoadThreadMode(): void {
   if (loadThreadPending) return;
   resetLoadThreadUiState();
   renderSettingsPanel();
+  void refreshEmailSettingsStatus();
 }
 
 async function submitLoadThread(): Promise<void> {
@@ -1219,6 +1319,54 @@ export function initSettingsPanel(
           `Removed key '${label}'.`
         );
       }
+    } else if (action === 'email-settings-connect') {
+      emailSettingsBusy = true;
+      renderSettingsPanel();
+      void fetchGmailAuthUrl(true)
+        .then(({ auth_url }) => {
+          window.open(auth_url, '_blank', 'noopener,noreferrer');
+          emailSettingsFeedback = 'OAuth window opened. Complete sign-in and revisit Settings.';
+        })
+        .catch((err: unknown) => {
+          emailSettingsFeedback = err instanceof Error ? err.message : 'Failed to start OAuth.';
+        })
+        .finally(() => {
+          emailSettingsBusy = false;
+          void refreshEmailSettingsStatus();
+        });
+    } else if (action === 'email-settings-toggle-pause' && emailSettingsStatus?.account) {
+      emailSettingsBusy = true;
+      renderSettingsPanel();
+      const nextPaused = !emailSettingsStatus.account.monitoring_paused;
+      void updateEmailSettings({ monitoring_paused: nextPaused })
+        .then(() => {
+          emailSettingsFeedback = nextPaused ? 'Email monitoring paused.' : 'Email monitoring resumed.';
+        })
+        .catch((err: unknown) => {
+          emailSettingsFeedback = err instanceof Error ? err.message : 'Update failed.';
+        })
+        .finally(() => {
+          emailSettingsBusy = false;
+          void refreshEmailSettingsStatus();
+        });
+    } else if (
+      action === 'email-settings-disconnect-retain' ||
+      action === 'email-settings-disconnect-delete'
+    ) {
+      const retain = action === 'email-settings-disconnect-retain';
+      emailSettingsBusy = true;
+      renderSettingsPanel();
+      void disconnectEmail(retain)
+        .then((res) => {
+          emailSettingsFeedback = `Disconnected. Email Memory: ${res.memory_action}. Preserved approved tasks: ${res.preserved_tasks}.`;
+        })
+        .catch((err: unknown) => {
+          emailSettingsFeedback = err instanceof Error ? err.message : 'Disconnect failed.';
+        })
+        .finally(() => {
+          emailSettingsBusy = false;
+          void refreshEmailSettingsStatus();
+        });
     }
   });
 
@@ -1307,4 +1455,5 @@ export function initSettingsPanel(
   });
 
   renderSettingsPanel();
+  void refreshEmailSettingsStatus();
 }

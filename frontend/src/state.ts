@@ -1,3 +1,5 @@
+import type { EmailPendingActionItem } from './services/email';
+
 export const API_BASE = import.meta.env?.VITE_API_BASE || 'http://localhost:8000';
 export const THREAD_STORAGE_KEY = 'amica_thread_id';
 export const DISMISSED_BRIEFING_KEY = 'amica_dismissed_briefing';
@@ -17,7 +19,7 @@ export const MEMORY_CATEGORIES = [
   'fact',
 ] as const;
 
-export const VALID_TABS = ['chat', 'tasks', 'calendar', 'health', 'memory', 'settings'] as const;
+export const VALID_TABS = ['chat', 'tasks', 'calendar', 'email', 'health', 'memory', 'settings'] as const;
 export type AppTab = (typeof VALID_TABS)[number];
 export type TabId = AppTab;
 
@@ -376,6 +378,13 @@ export interface TaskItem {
   status: string | null;
   recurrence?: string | null;
   depends_on_ids?: string[];
+  tags?: string[];
+  source_type?: string | null;
+  source_provider?: string | null;
+  source_account_id?: string | null;
+  source_thread_id?: string | null;
+  source_message_id?: string | null;
+  source_status?: string | null;
   created_at: string | null;
   updated_at: string | null;
 }
@@ -455,6 +464,7 @@ export interface AppState {
   personality: PersonalityState;
   threadVibeOverride: VibeId | null;
   briefingDirty: boolean;
+  pendingEmailActions: EmailPendingActionItem[];
   health: HealthState;
 }
 
@@ -612,6 +622,7 @@ export const state: AppState = {
   },
   threadVibeOverride: null,
   briefingDirty: false,
+  pendingEmailActions: [],
   health: {
     activeSubTab: readHealthSubTab(),
     metricTrendType: 'weight',
