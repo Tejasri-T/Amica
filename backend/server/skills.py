@@ -1254,6 +1254,7 @@ SKILL_REGISTRY: dict[str, Skill] = {
             "- Dependencies: Link prerequisites only via `depends_on_ids` with valid existing task UUIDs (look them up with `get_tasks`; never guess a UUID), and never create circular chains. If `complete_task` returns a blocked notice, tell the user which prerequisites are still open and ask whether to complete the task anyway; retry with `force=True` only after they explicitly say yes.\n"
             "- Recurring tasks: Completing a 'daily', 'weekly', or 'monthly' task automatically schedules the next occurrence. Mention that in your summary and do not create the next occurrence yourself.\n"
             "- Overlaps: When `add_task` or `update_task` returns an overlap warning, name the conflicting task(s) and offer conflict-free alternative slots. Keep the user's requested slot unless they ask to move it.\n"
+            "- Duration: If the user did not specify a duration (`duration_minutes`), only ask how long it will take when the duration is genuinely uncertain or variable (e.g., open-ended work, studying, errands, or meetings without a clear length, especially when scheduling a time slot). Do not ask for every task—for routine, self-evident, or unscheduled tasks, use a sensible estimate or the default.\n"
             "- Large lists: `get_tasks` can be truncated. If the result says `truncated`, narrow the filters or tell the user you are showing a partial list."
         ),
         tools=list(task_tools),
