@@ -19,17 +19,25 @@ Amica combines an async **LangGraph** agent, a **FastAPI** backend, **PostgreSQL
 ## Key Capabilities
 
 - **Conversational Agent with Deterministic Verification**: Streams responses over Server-Sent Events (`POST /chat/stream`) or standard JSON (`POST /chat`), and runs deterministic post-draft checks (`verify_plan`) for schedule overlaps, dependency ordering, and nutrition allergen safety before finalizing responses.
-- **Progressive Skill Loading**: Keeps core task and memory tools bound while dynamically activating specialized skills on demand (`activate_skill` and `set_execution_plan`):
+- **Progressive Skill Loading**: Keeps core task, memory, and vibe tools bound while dynamically activating specialized skills on demand (`activate_skill` and `set_execution_plan`):
+  - `tasks` & `memory`: Procedural guidelines reusing core task and memory tools.
   - `lifestyle`: Outfit and daily decision guidance with live weather lookup via Open-Meteo (`get_weather`).
-  - `nutrition`: Meal planning with ingredient-level allergen validation (`validate_meal_ingredients`) against stored health/nutrition memories.
+  - `nutrition`: Area-aware meal planning, macro calculation, diet plan management, meal logging, and ingredient-level allergen/clinical validation (`validate_meal_ingredients`, `save_diet_plan`).
+  - `fitness`: Environmental readiness (`get_weather`, `get_air_quality`), MET-based workout calorie estimation, workout logging, and body/activity metrics.
+  - `wellbeing`: Sleep/hydration/recovery tracking, readiness summaries, condition management (NIH Clinical Tables & MedlinePlus), and wellness entry edits.
   - `planner`: Holistic daily and weekly organization balancing deadlines, prerequisites, and energy routines.
+  - `email`: Memory-first email retrieval, Gmail search, draft composition, follow-ups, task proposals, and staged send/draft approval flows.
 - **Task & Schedule Management**: Supports priorities (`low`, `medium`, `high`), durations, time-slot conflict detection, anchored recurrence (`none`, `daily`, `weekly`, `monthly`), and directed task dependencies (`task_dependencies`) that block completion of dependent tasks unless explicitly overridden.
 - **Two-Tier Memory & Privacy Guardrails**:
   - **Short-term thread state**: Checkpointed in PostgreSQL via LangGraph `AsyncPostgresSaver` (with `InMemorySaver` fallback).
   - **Long-term personal memory**: Stored in PostgreSQL (`user_memories`) across 8 categories (`preference`, `lifestyle`, `wardrobe`, `health`, `nutrition`, `routine`, `goal`, `fact`), injected via a character-budgeted summary, and updated post-turn in the background using LangMem's `create_memory_manager` Core API. Health records and sensitive personal attributes are excluded from automatic background extraction.
-- **Proactive Daily Briefing**: `GET /briefing` evaluates overdue tasks, deadlines within 24 hours, schedule overlaps, and overloaded days without requiring an LLM call for signal detection, caching summaries per signal and memory state.
+- **Proactive Daily Briefing**: `GET /briefing` evaluates overdue tasks, deadlines within 24 hours, schedule overlaps, and overloaded days without requiring an LLM call for signal detection, caching summaries per signal, memory, and vibe state.
+- **Health, Nutrition, Fitness & Wellbeing Suite**: Area-aware wellness tracking for health profiles, conditions (with clinical diet guardrails), normalized metrics, workout sessions, active diet plans, and idempotent meal logging, backed by allowlisted external lookups (Open-Meteo, Open Food Facts, USDA FoodData Central, NIH Clinical Tables, MedlinePlus).
+- **Gmail Email Integration & In-Chat Approval Cards**: OAuth2 Gmail connection with encrypted token storage, incremental sync, noise screening, structured email memory, follow-ups, task proposals, and human-in-the-loop **In-Chat Approval Cards** so no email is ever sent autonomously.
+- **Voice-to-Text Transcription**: Browser `MediaRecorder` voice input routed to Groq Whisper (`POST /transcribe`) with key rotation, magic-byte validation, and optional auto-send.
+- **Personality Vibes & Thread Overrides**: Six validated personality presets (`warm`, `tactical`, `calm`, `playful`, `professional`, `analytical`) with user defaults and per-thread overrides.
 - **LLM Router (Model Roulette)**: Supports multiple API keys and fallback pools across `google`, `groq`, `openai`, `anthropic`, `openrouter`, and `openai_compatible` endpoints using `priority` or `round_robin` strategies, with runtime status, key management, and cooldown resets.
-- **5-Panel TypeScript Frontend**: Interactive views for **Chat** (with proactive briefing card and thread persistence), **Tasks**, **Schedule**, **Memory** (browse, filter, edit, delete), and **Settings** (health checks, thread management, and LLM Router controls).
+- **7-Panel TypeScript Frontend**: Interactive views for **Chat** (with proactive briefing card, `Shift+Enter` newlines, Stop Response button, voice input, and in-chat email approval cards), **Tasks**, **Schedule**, **Health** (Chart.js visualizations & quick-log), **Email** (inbox, search, thread memory, follow-ups, task proposals), **Memory** (browse, filter, edit, delete), and **Settings** (diagnostics, thread recovery by ID, personality vibes, Gmail OAuth, and LLM Router controls), with URL-hash tab persistence and a responsive mobile sidebar drawer.
 
 ## Architecture
 
@@ -147,6 +155,10 @@ Open the Vite dev server URL (typically `http://localhost:5173`).
 | `PROACTIVE_OVERLOAD_THRESHOLD_MINUTES` | `480` | Daily scheduled minutes threshold that triggers overloaded-day briefing signals. |
 | `ALLOWED_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | Comma-separated CORS origins allowed by FastAPI. |
 | `GEMINI_MODEL` | `gemini-3.5-flash-lite` | Default model used in legacy mode when Model Roulette is not configured. |
+| `BRIEFING_LLM_TIMEOUT_SECONDS` | `15` | Timeout for the unbound LLM summarization call in `GET /briefing`. |
+| `STT_MODEL` | `whisper-large-v3-turbo` | Groq Whisper model for `POST /transcribe` (`whisper-large-v3-turbo` or `whisper-large-v3`). |
+| `STT_MAX_FILE_SIZE_MB` | `25` | Maximum audio upload size in MB for voice transcription. |
+| `EMAIL_TOKEN_ENCRYPTION_KEY` | *(ephemeral if unset)* | Fernet key for encrypting Gmail OAuth tokens at rest across restarts. |
 
 ### LLM Router (Model Roulette)
 
@@ -176,14 +188,22 @@ Model entries in `LLM_CHAT_MODELS` and `LLM_MEMORY_MODELS` use comma-separated `
 | `GET /` & `GET /health` | Service metadata, health status, and LLM router health summary. |
 | `POST /chat` | Synchronous chat turn with optional `request_id` idempotency and background memory extraction. |
 | `POST /chat/stream` | Token-by-token SSE streaming chat endpoint (`text/event-stream`). |
-| `GET /chat/history/{thread_id}` | Retrieve ordered conversation messages from LangGraph checkpoints. |
+| `GET /chat/history/{thread_id}` | Retrieve ordered conversation messages from LangGraph checkpoints (supports `?must_exist=true`). |
+| `PUT /chat/history/{thread_id}/vibe` | Set or clear a temporary per-thread personality vibe override. |
 | `DELETE /chat/history/{thread_id}` | Clear checkpointed history for a conversation thread. |
-| `GET /briefing` | Deterministic proactive briefing signals with memory-aware TTL caching. |
+| `GET /preferences/personality`, `PUT /preferences/personality` | Read or update the user's saved default personality vibe and preset catalog. |
+| `GET /transcription/status`, `POST /transcribe` | Masked Groq Whisper readiness status and multipart audio transcription. |
+| `GET /briefing` | Deterministic proactive briefing signals with memory- and vibe-aware TTL caching. |
 | `GET /tasks`, `GET /tasks/all`, `GET /schedule` | List active tasks, all tasks, or chronologically ordered scheduled tasks. |
 | `PATCH /tasks/{task_id}/complete` | Complete a task (validates dependencies and schedules next recurrence if applicable). |
 | `DELETE /tasks/{task_id}` | Permanently delete a task. |
 | `GET /memories`, `PATCH /memories/{memory_id}`, `DELETE /memories/{memory_id}` | List, update, or delete stored long-term memories. |
 | `GET /llm/status`, `PUT /llm/models/order`, `POST /llm/keys`, `DELETE /llm/keys/{provider}/{key_label}`, `POST /llm/cooldowns/reset`, `POST /llm/reload` | Inspect and manage Model Roulette pools, runtime keys, and cooldowns. |
+| `GET /wellness/context`, `GET/PUT /wellness/profile`, `GET/POST/PATCH/DELETE /wellness/conditions` | Level 2 readiness context, health profile, and condition management. |
+| `GET/POST/PATCH/DELETE /wellness/metrics`, `/wellness/workouts`, `/wellness/diet-plan`, `/wellness/meals` | Health metrics, workout logging/summaries, diet plans, and idempotent meal logging. |
+| `GET /email/status`, `GET /email/oauth/url`, `GET /email/oauth/callback`, `POST /email/sync`, `POST /email/disconnect` | Gmail OAuth connection, sync settings, and incremental inbox sync. |
+| `GET /email/messages`, `POST /email/search`, `POST /email/drafts/*`, `POST /email/pending-actions/{id}/confirm\|cancel\|mark-sent` | Email retrieval, search, drafts, and human-in-the-loop staged send/draft approvals. |
+| `GET/DELETE /email/memory/*`, `GET/PATCH /email/follow-ups/*`, `GET/POST /email/task-proposals/*`, `GET/PATCH /email/notifications/*` | Structured email memory, follow-ups, task proposals, and notifications. |
 
 ## Verification
 
@@ -194,10 +214,11 @@ cd backend
 pytest
 ```
 
-Verify the TypeScript compilation and production Vite bundle:
+Verify the TypeScript compilation, unit tests, and production Vite bundle:
 
 ```bash
 cd frontend
+npm test
 npm run build
 ```
 
@@ -214,8 +235,14 @@ Amica/
 │   │   ├── memory_tools.py      # Foreground memory tools & LangMem background extractor
 │   │   ├── task_tools.py        # LangChain task CRUD & conflict tools
 │   │   ├── skills.py            # Progressive skill registry, weather, allergen guardrails
-│   │   └── llm_router/          # Multi-provider/key fallback router & cooldown registry
-│   └── tests/                   # Pytest suites (LLM router and Phase A–D verification)
+│   │   ├── personalities.py     # Personality vibe loader & prompt block renderer
+│   │   ├── external_services.py # Allowlisted HTTP client with TTL cache & redirects
+│   │   ├── wellness_lookup.py   # Open-Meteo, Open Food Facts, USDA, NIH/MedlinePlus
+│   │   ├── data/                # Curated personalities, condition rules, regional foods
+│   │   ├── llm_router/          # Multi-provider/key fallback router & cooldown registry
+│   │   ├── transcription/       # Groq Whisper STT service & credential rotation
+│   │   └── email_service/       # Gmail OAuth, sync, screening, memory, pending actions
+│   └── tests/                   # Pytest suites (LLM router, STT, wellness, email, Phase A–D)
 ├── frontend/
 │   ├── index.html
 │   ├── package.json
@@ -224,7 +251,9 @@ Amica/
 │       ├── main.ts              # App shell, sidebar navigation, boot lifecycle
 │       ├── state.ts             # Shared state, types, API base config
 │       ├── dom.ts, icons.ts, markdown.ts, style.css
-│       └── panels/              # briefing, chat, tasks, schedule, memory, settings
+│       ├── components/          # Health charts/sub-views & email approval cards
+│       ├── services/            # Wellness, transcription, and email API clients
+│       └── panels/              # briefing, chat, tasks, schedule, health, email, memory, settings
 ├── docker-compose.yml           # PostgreSQL 16 service definition
 └── start_backend.bat            # Windows helper to start Postgres + FastAPI backend
 ```
