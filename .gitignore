@@ -5,4 +5,5 @@ PROJECT_REPORT.*
 __pycache__/
 *.py[cod]
 /plans
-
+project_specification.*
+AMICA_Project*
