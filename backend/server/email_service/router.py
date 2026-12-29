@@ -16,7 +16,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from database import get_db_session, parse_uuid, resolve_timezone, utcnow
+from database import get_db_session, parse_uuid, resolve_timezone, to_utc_iso, utcnow
 
 from .analyzer import compose_or_refine_email
 from .gmail_adapter import get_provider_adapter
@@ -518,7 +518,7 @@ async def search_provider_emails(
                 "sender": m.sender,
                 "recipients": m.recipients,
                 "subject": m.subject,
-                "sent_at": m.sent_at.isoformat() if m.sent_at else None,
+                "sent_at": to_utc_iso(m.sent_at),
                 "has_attachments": m.has_attachments,
                 "attachment_names": m.attachment_names,
                 "labels": m.labels,
@@ -566,7 +566,7 @@ async def read_original_message(
         "recipients": original.meta.recipients,
         "cc": original.meta.cc,
         "subject": original.meta.subject,
-        "sent_at": original.meta.sent_at.isoformat() if original.meta.sent_at else None,
+        "sent_at": to_utc_iso(original.meta.sent_at),
         "body_text": original.body_text,
         "body_source": original.body_source,
         "attachments": [

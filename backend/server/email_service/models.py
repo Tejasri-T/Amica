@@ -29,7 +29,7 @@ from sqlalchemy import (
     Uuid,
 )
 
-from database import Base, utcnow
+from database import Base, to_utc_iso, utcnow
 
 
 def _json_loads(raw: Any, default: Any) -> Any:
@@ -123,8 +123,8 @@ class EmailAccount(Base):
             "can_send": has_compose,
             "status": self.status,
             "has_cursor": bool(self.sync_cursor),
-            "last_checked_at": self.last_checked_at.isoformat() if self.last_checked_at else None,
-            "next_check_at": self.next_check_at.isoformat() if self.next_check_at else None,
+            "last_checked_at": to_utc_iso(self.last_checked_at),
+            "next_check_at": to_utc_iso(self.next_check_at),
             "last_error": self.last_error,
             "monitoring_mode": self.monitoring_mode,
             "check_interval_minutes": self.check_interval_minutes,
@@ -133,8 +133,8 @@ class EmailAccount(Base):
             "in_app_alerts_enabled": bool(self.in_app_alerts_enabled),
             "alert_threshold": self.alert_threshold,
             "history_window_days": self.history_window_days,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "created_at": to_utc_iso(self.created_at),
+            "updated_at": to_utc_iso(self.updated_at),
         }
 
 
@@ -202,7 +202,7 @@ class EmailMessageMeta(Base):
             "recipients": _json_loads(self.recipients_json, []),
             "cc": _json_loads(self.cc_json, []),
             "subject": self.subject,
-            "sent_at": self.sent_at.isoformat() if self.sent_at else None,
+            "sent_at": to_utc_iso(self.sent_at),
             "has_attachments": bool(self.has_attachments),
             "attachment_names": _json_loads(self.attachment_names_json, []),
             "labels": _json_loads(self.labels_json, []),
@@ -218,8 +218,8 @@ class EmailMessageMeta(Base):
             "intent": self.intent,
             "response_needed": bool(self.response_needed),
             "urgency_level": self.urgency_level,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "created_at": to_utc_iso(self.created_at),
+            "updated_at": to_utc_iso(self.updated_at),
         }
 
 
@@ -272,9 +272,9 @@ class EmailThreadMemory(Base):
             "expected_responder": self.expected_responder,
             "categories": _json_loads(self.categories_json, []),
             "source_status": self.source_status,
-            "last_message_at": self.last_message_at.isoformat() if self.last_message_at else None,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "last_message_at": to_utc_iso(self.last_message_at),
+            "created_at": to_utc_iso(self.created_at),
+            "updated_at": to_utc_iso(self.updated_at),
         }
 
 
@@ -339,11 +339,9 @@ class EmailKnowledgeRecord(Base):
             "superseded_by_id": str(self.superseded_by_id) if self.superseded_by_id else None,
             "source_status": self.source_status,
             "certainty": self.certainty,
-            "extraction_timestamp": (
-                self.extraction_timestamp.isoformat() if self.extraction_timestamp else None
-            ),
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "extraction_timestamp": to_utc_iso(self.extraction_timestamp),
+            "created_at": to_utc_iso(self.created_at),
+            "updated_at": to_utc_iso(self.updated_at),
         }
 
 
@@ -399,8 +397,8 @@ class EmailFollowUp(Base):
             "resolution_note": self.resolution_note,
             "resolved_by_message_id": self.resolved_by_message_id,
             "promoted_task_id": str(self.promoted_task_id) if self.promoted_task_id else None,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "created_at": to_utc_iso(self.created_at),
+            "updated_at": to_utc_iso(self.updated_at),
         }
 
 
@@ -463,8 +461,8 @@ class EmailTaskProposal(Base):
             "certainty": self.certainty,
             "owner": self.owner,
             "status": self.status,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "created_at": to_utc_iso(self.created_at),
+            "updated_at": to_utc_iso(self.updated_at),
         }
 
 
@@ -509,7 +507,7 @@ class EmailNotification(Base):
             "summary": self.summary,
             "is_read": bool(self.is_read),
             "is_dismissed": bool(self.is_dismissed),
-            "created_at": self.created_at.isoformat() if self.created_at else None,
+            "created_at": to_utc_iso(self.created_at),
         }
 
 
@@ -546,12 +544,10 @@ class EmailContactContext(Base):
             "context_summary": self.context_summary,
             "thread_ids": _json_loads(self.thread_ids_json, []),
             "interaction_count": self.interaction_count,
-            "last_interaction_at": (
-                self.last_interaction_at.isoformat() if self.last_interaction_at else None
-            ),
+            "last_interaction_at": to_utc_iso(self.last_interaction_at),
             "user_corrected": bool(self.user_corrected),
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "created_at": to_utc_iso(self.created_at),
+            "updated_at": to_utc_iso(self.updated_at),
         }
 
 
@@ -594,8 +590,8 @@ class EmailCrossThreadLink(Base):
             "rationale": self.rationale,
             "is_inferred": bool(self.is_inferred),
             "status": self.status,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "created_at": to_utc_iso(self.created_at),
+            "updated_at": to_utc_iso(self.updated_at),
         }
 
 
@@ -653,9 +649,9 @@ class EmailPendingAction(Base):
             "provider_draft_id": self.provider_draft_id,
             "sent_message_id": self.sent_message_id,
             "status": self.status,
-            "claimed_at": self.claimed_at.isoformat() if self.claimed_at else None,
+            "claimed_at": to_utc_iso(self.claimed_at),
             "last_error": self.last_error,
-            "expires_at": self.expires_at.isoformat() if self.expires_at else None,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "expires_at": to_utc_iso(self.expires_at),
+            "created_at": to_utc_iso(self.created_at),
+            "updated_at": to_utc_iso(self.updated_at),
         }

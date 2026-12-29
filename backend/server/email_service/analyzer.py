@@ -18,6 +18,7 @@ from typing import Any, Literal, Optional
 from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel, Field
 
+from database import to_utc_iso
 from .provider import NormalizedOriginalMessage
 from .security import sanitize_log_error, wrap_untrusted_email
 
@@ -348,7 +349,7 @@ async def analyze_email_message(
         f"To: {', '.join(meta.recipients)}\n"
         f"Cc: {', '.join(meta.cc)}\n"
         f"Subject: {meta.subject}\n"
-        f"Date: {meta.sent_at.isoformat() if meta.sent_at else 'unknown'}\n"
+        f"Date: {to_utc_iso(meta.sent_at) or 'unknown'}\n"
         f"Labels: {', '.join(meta.labels)}\n\n"
         f"Body:\n{body_note}"
     )

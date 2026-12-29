@@ -17,7 +17,7 @@ from typing import Any, Literal, Optional
 
 from langchain_core.tools import BaseTool, tool
 
-from database import get_db_session, parse_uuid
+from database import get_db_session, parse_uuid, to_utc_iso
 from memory_tools import get_scoped_chat_thread_id, get_scoped_user_id
 
 from .analyzer import compose_or_refine_email
@@ -167,7 +167,7 @@ def email_search(
             "folder_role": m.folder_role,
             "sender": m.sender,
             "subject": m.subject,
-            "sent_at": m.sent_at.isoformat() if m.sent_at else None,
+            "sent_at": to_utc_iso(m.sent_at),
             "has_attachments": m.has_attachments,
             "attachment_names": m.attachment_names,
             "labels": m.labels,
@@ -227,7 +227,7 @@ def email_read_original(external_message_id: str) -> str:
         f"From: {original.meta.sender}\n"
         f"To: {', '.join(original.meta.recipients)}\n"
         f"Cc: {', '.join(original.meta.cc)}\n"
-        f"Date: {original.meta.sent_at.isoformat() if original.meta.sent_at else 'unknown'}\n"
+        f"Date: {to_utc_iso(original.meta.sent_at) or 'unknown'}\n"
         f"Subject: {original.meta.subject}\n"
         f"Thread ID: {original.meta.external_thread_id} | Message ID: {original.meta.external_message_id}"
         f"{att_note}\n\n"

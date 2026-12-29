@@ -2263,6 +2263,24 @@ body {
   flex-wrap: wrap;
 }
 
+.llm-card-header > div:first-child {
+  flex: 1;
+  min-width: 220px;
+}
+
+#settings-email-card .llm-card-header + .settings-feedback {
+  margin-top: 4px;
+  line-height: 1.5;
+}
+
+#settings-email-card .settings-actions {
+  margin-top: 12px;
+}
+
+#settings-email-card .settings-actions + .settings-feedback {
+  margin-top: 10px;
+}
+
 .llm-toolbar {
   display: flex;
   align-items: center;

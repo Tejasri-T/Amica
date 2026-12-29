@@ -105,6 +105,14 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+def to_utc_iso(dt: Optional[datetime]) -> Optional[str]:
+    """Serialize a naive UTC (or tz-aware) datetime as ISO-8601 UTC ending in 'Z'."""
+    if dt is None:
+        return None
+    aware = dt.astimezone(timezone.utc) if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return aware.isoformat().replace("+00:00", "Z")
+
+
 # ---------------------------------------------------------------------------
 # Enums
 # ---------------------------------------------------------------------------
@@ -203,8 +211,8 @@ class Task(Base):
             "source_thread_id": self.source_thread_id,
             "source_message_id": self.source_message_id,
             "source_status": self.source_status,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "created_at": to_utc_iso(self.created_at),
+            "updated_at": to_utc_iso(self.updated_at),
         }
 
     def __repr__(self) -> str:
@@ -260,8 +268,8 @@ class UserMemory(Base):
             "key": self.key,
             "content": self.content,
             "source": self.source,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "created_at": to_utc_iso(self.created_at),
+            "updated_at": to_utc_iso(self.updated_at),
         }
 
     def __repr__(self) -> str:
@@ -331,8 +339,8 @@ class UserHealthProfile(Base):
             "water_target_ml": self.water_target_ml,
             "sleep_target_hrs": self.sleep_target_hrs,
             "weekly_workout_days": self.weekly_workout_days,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "created_at": to_utc_iso(self.created_at),
+            "updated_at": to_utc_iso(self.updated_at),
         }
 
 
@@ -360,8 +368,8 @@ class UserPreference(Base):
             "id": str(self.id),
             "user_id": self.user_id,
             "vibe": safe_vibe,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "created_at": to_utc_iso(self.created_at),
+            "updated_at": to_utc_iso(self.updated_at),
         }
 
 
@@ -407,9 +415,9 @@ class UserCondition(Base):
             "constraint_tags": _safe_json_loads(self.constraint_tags, {}),
             "medlineplus_summary": self.medlineplus_summary,
             "medlineplus_url": self.medlineplus_url,
-            "cached_at": self.cached_at.isoformat() if self.cached_at else None,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "cached_at": to_utc_iso(self.cached_at),
+            "created_at": to_utc_iso(self.created_at),
+            "updated_at": to_utc_iso(self.updated_at),
         }
 
 
@@ -448,12 +456,12 @@ class HealthMetric(Base):
             "value": self.value,
             "unit": self.unit,
             "measurement_type": self.measurement_type,
-            "sleep_start": self.sleep_start.isoformat() if self.sleep_start else None,
-            "sleep_end": self.sleep_end.isoformat() if self.sleep_end else None,
+            "sleep_start": to_utc_iso(self.sleep_start),
+            "sleep_end": to_utc_iso(self.sleep_end),
             "wake_date": self.wake_date.isoformat() if self.wake_date else None,
             "notes": self.notes,
             "source": self.source,
-            "logged_at": self.logged_at.isoformat() if self.logged_at else None,
+            "logged_at": to_utc_iso(self.logged_at),
         }
 
 
@@ -497,8 +505,8 @@ class WorkoutSession(Base):
             "distance_km": self.distance_km,
             "notes": self.notes,
             "source": self.source,
-            "logged_at": self.logged_at.isoformat() if self.logged_at else None,
-            "ended_at": self.ended_at.isoformat() if self.ended_at else None,
+            "logged_at": to_utc_iso(self.logged_at),
+            "ended_at": to_utc_iso(self.ended_at),
         }
 
 
@@ -544,8 +552,8 @@ class DietPlan(Base):
             "is_active": bool(self.is_active),
             "active_from": self.active_from.isoformat() if self.active_from else None,
             "active_until": self.active_until.isoformat() if self.active_until else None,
-            "created_at": self.created_at.isoformat() if self.created_at else None,
-            "updated_at": self.updated_at.isoformat() if self.updated_at else None,
+            "created_at": to_utc_iso(self.created_at),
+            "updated_at": to_utc_iso(self.updated_at),
         }
 
 
@@ -600,7 +608,7 @@ class MealLog(Base):
             "allergen_warning": _safe_json_loads(self.allergen_warning, None),
             "calculation_id": self.calculation_id,
             "source": self.source,
-            "logged_at": self.logged_at.isoformat() if self.logged_at else None,
+            "logged_at": to_utc_iso(self.logged_at),
         }
 
 
@@ -3095,7 +3103,7 @@ def get_health_metrics_summary(
                     "aggregation": "latest",
                     "value": latest_row.value,
                     "unit": unit,
-                    "logged_at": latest_row.logged_at.isoformat(),
+                    "logged_at": to_utc_iso(latest_row.logged_at),
                     "count": len(mrows),
                 }
             elif mode == "sum":
@@ -3684,7 +3692,7 @@ def get_meal_calculation_draft(
             "user_id": draft.user_id,
             "payload": _safe_json_loads(draft.payload_json, {}),
             "logged_meal_id": str(draft.logged_meal_id) if draft.logged_meal_id else None,
-            "expires_at": draft.expires_at.isoformat(),
+            "expires_at": to_utc_iso(draft.expires_at),
         }
 
 
